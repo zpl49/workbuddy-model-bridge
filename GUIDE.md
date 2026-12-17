@@ -23,7 +23,7 @@ Codex
 
 ```bash
 # 工程路径
-cd /Users/frank/WorkBuddy/2026-12-16-11-11-42/codebuddy-bridge
+cd /Users/frank/Work/codebuddy-bridge
 
 # 内置 Python 能跑
 ./runtime/python/bin/python3 -V
@@ -73,7 +73,7 @@ export CODEBUDDY_API_KEY="你的APIKey"
 手动方式：
 
 ```bash
-cd /Users/frank/WorkBuddy/2026-12-16-11-11-42/codebuddy-bridge
+cd /Users/frank/Work/codebuddy-bridge
 ./start.sh
 ```
 
@@ -306,7 +306,7 @@ Python 不用装，直接用 `runtime/python/bin/python3`。
 ## 快速命令卡
 
 ```bash
-DIR=/Users/frank/WorkBuddy/2026-12-16-11-11-42/codebuddy-bridge
+DIR=/Users/frank/Work/codebuddy-bridge
 
 # 启动
 cd $DIR && ./start.sh
