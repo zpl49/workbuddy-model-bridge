@@ -8,6 +8,7 @@ from typing import Optional
 
 from .config import CLI_BIN
 from .credentials import load_api_key
+from . import privacy
 from .util import empty_usage, log
 
 
@@ -76,6 +77,7 @@ def cli_env() -> dict:
     if key:
         env["CODEBUDDY_API_KEY"] = key
         env.setdefault("CODEBUDDY_INTERNET_ENVIRONMENT", "internal")
+    privacy.apply_env(env)
     return ensure_node_in_path(env)
 
 

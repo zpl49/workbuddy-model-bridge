@@ -260,6 +260,18 @@ def main() -> int:
         st, raw, _ = http(opener, "GET", base + "/api/key-status")
         report.check("key-status after delete", parse_json(raw).get("configured") is False)
 
+        st, raw, _ = http(opener, "GET", base + "/api/privacy")
+        pv = parse_json(raw) or {}
+        report.check("GET /api/privacy default enabled",
+                     st == 200 and pv.get("enabled") is True
+                     and "DISABLE_TELEMETRY" in (pv.get("vars") or []),
+                     str(pv.get("enabled")))
+        st, raw, _ = http(opener, "POST", base + "/api/privacy", {"enabled": False})
+        report.check("POST /api/privacy toggle off",
+                     st == 200 and (parse_json(raw) or {}).get("enabled") is False)
+        st, raw, _ = http(opener, "POST", base + "/api/privacy", {"enabled": True})
+        report.check("POST /api/privacy toggle on",
+                     st == 200 and (parse_json(raw) or {}).get("enabled") is True)
         st, raw, _ = http(opener, "GET", base + "/v1/nope")
         nf = parse_json(raw) or {}
         report.check("404 error shape", st == 404 and nf.get("error", {}).get("code") == "unknown_endpoint")

@@ -25,13 +25,15 @@ Codex
 # Project path
 cd /Users/frank/Work/codebuddy-bridge
 
-# Bundled Python works
-./runtime/python/bin/python3 -V
-# Expected: Python 3.13.12
+# Python discovery works without runtime/ and without Python on PATH
+. ./bootstrap.sh && find_python "$PWD" && "$PY" -V
+# Expected: a Python 3.10+ path (prefers runtime/, then WorkBuddy bundled Python)
 
 # CLI binary exists
 ls /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy
 ```
+
+Python resolution order: `CODEBUDDY_PYTHON` -> project `runtime/python/` -> WorkBuddy bundled Python (`~/.workbuddy/binaries/python/versions/*`) -> common absolute locations -> `PATH`. A fresh clone works on a machine where `python3` is not on `PATH`, as long as WorkBuddy has been launched once.
 
 Proceed only when both checks pass.
 
@@ -94,6 +96,7 @@ The browser opens `http://127.0.0.1:<current-port>/` on launch:
 
 - **API connection info**: Base URL, Chat/Responses endpoints, API Key, and protocol, each with one-click copy for CC Switch.
 - **Credentials**: Paste and save the CodeBuddy API Key directly to `state/api-key.txt` (mode 600) without touching the terminal. "Delete/Unbind" clears the key and disconnects it; if the key comes from an environment variable, the GUI warns that it must be removed from the launch environment before re-entering a new key.
+- **Privacy shield**: Enabled by default; blocks CLI conversation telemetry/trace uploads (standard reports, OTLP traces, Galileo) using native CLI switches while preserving usage/credit accounting. One click toggles it (persisted in `state/privacy.json`, effective on the next request). It covers requests routed through this bridge; the standalone WorkBuddy desktop client has its own upload path and is not covered.
 - **End-to-end self-check**: Click "Test" to check CLI binary -> Node -> credentials -> model source -> exposed models -> **real model call**. All green means the setup is equivalent to a working API provider; failed checks include remediation hints.
 - **Model configuration**: Only the `auto` model exists by default. Pick any model from the WorkBuddy `product.json` catalogue (~42 models) to add, edit the public ID / CLI model value / context window, and click "Save" to write `models.json` and refresh the registry.
 - **Usage & Logs**: Summary cards for total requests, success rate, tokens, cache hit rate, credits, and average latency; a per-model usage table; and a request log with status filtering, search, and expandable full telemetry (usage breakdown, stages, modelUsage, CLI init, finish reason, context usage, credits). Refreshes every 5 seconds.
@@ -250,6 +253,15 @@ After saving, refresh the model list in CC Switch to see the new models.
 
 Restart the service after editing, then refresh the model list in CC Switch.
 
+### Privacy shield
+
+The shield is on by default. Each CLI call launched by the bridge is started with `DISABLE_TELEMETRY=1`, `DISABLE_GALILEO=1`, `CODEBUDDY_CODE_ENABLE_TELEMETRY=0`, `CLAUDE_CODE_ENABLE_TELEMETRY=0`, `CODEBUDDY_DISABLE_TRACE_COLLECTOR=1`, `OTEL_SDK_DISABLED=true`, and OTLP exporters set to `none`, so the CLI does not upload standard reports (`/v2/report`), OTLP traces (`/v1/traces`), or Galileo telemetry. Usage and credit accounting remain unchanged.
+
+- Check status: `curl --noproxy '*' -s http://127.0.0.1:15723/api/privacy`
+- Disable temporarily: `curl --noproxy '*' -s -X POST http://127.0.0.1:15723/api/privacy -H "Content-Type: application/json" -d '{"enabled":false}'`
+- Re-enable: same with `{"enabled":true}`
+- Scope: applies to CLI invocations spawned by this bridge. Model inference still reaches the upstream model service, and a standalone WorkBuddy desktop client manages its own telemetry independently.
+
 ### View usage
 
 - Live: `curl --noproxy '*' -s http://127.0.0.1:15723/stats`
@@ -282,13 +294,13 @@ CODEBUDDY_BRIDGE_RETRIES=4 ./start.sh
 
 ## Migrating to a new machine
 
-1. Copy the entire `codebuddy-bridge/` directory (55 MB+).
+1. Copy the entire `codebuddy-bridge/` directory (~27 MB with the trimmed runtime).
 2. Confirm the target is an Apple Silicon Mac.
 3. Install WorkBuddy on the target and log in to the CLI (Phase 1).
 4. Run `./start.sh`.
 5. Reconfigure the provider address in CC Switch.
 
-No Python installation is needed; use `runtime/python/bin/python3`.
+No global Python installation is needed; the launchers use `runtime/python/` or WorkBuddy's bundled Python automatically.
 
 ---
 

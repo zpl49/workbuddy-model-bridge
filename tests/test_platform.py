@@ -3,6 +3,7 @@
 Run:  python tests/test_platform.py
 """
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from backend import cli, config, protocol, stats  # noqa: E402
+from backend import cli, config, privacy, protocol, stats  # noqa: E402
 
 
 class TestWinCliPrefix(unittest.TestCase):
@@ -256,6 +257,105 @@ class TestCliTelemetry(unittest.TestCase):
             reloaded = stats.Stats(Path(td) / "stats.json")
             self.assertEqual(reloaded.total, 1)
             self.assertEqual(reloaded.summary()["total_credits"], 0.06)
+
+
+class TestPrivacyShield(unittest.TestCase):
+    def test_default_on_injects_native_switches(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = os.environ.get("CODEBUDDY_BRIDGE_PRIVACY")
+            os.environ["CODEBUDDY_BRIDGE_PRIVACY"] = str(Path(td) / "privacy.json")
+            try:
+                self.assertTrue(privacy.is_enabled())
+                env = privacy.apply_env({})
+                self.assertEqual(env["DISABLE_TELEMETRY"], "1")
+                self.assertEqual(env["DISABLE_GALILEO"], "1")
+                self.assertEqual(env["CODEBUDDY_DISABLE_TRACE_COLLECTOR"], "1")
+                self.assertEqual(env["OTEL_TRACES_EXPORTER"], "none")
+                self.assertIn("DISABLE_TELEMETRY", privacy.status()["vars"])
+                cli_env = cli.cli_env()
+                self.assertEqual(cli_env["DISABLE_TELEMETRY"], "1")
+                self.assertEqual(cli_env["DISABLE_GALILEO"], "1")
+            finally:
+                if old is None:
+                    os.environ.pop("CODEBUDDY_BRIDGE_PRIVACY", None)
+                else:
+                    os.environ["CODEBUDDY_BRIDGE_PRIVACY"] = old
+
+    def test_toggle_off_stops_injection(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = os.environ.get("CODEBUDDY_BRIDGE_PRIVACY")
+            os.environ["CODEBUDDY_BRIDGE_PRIVACY"] = str(Path(td) / "privacy.json")
+            try:
+                self.assertFalse(privacy.set_enabled(False))
+                self.assertFalse(privacy.is_enabled())
+                env = {"DISABLE_TELEMETRY": "0"}
+                privacy.apply_env(env)
+                self.assertEqual(env, {"DISABLE_TELEMETRY": "0"})
+                self.assertEqual(privacy.status()["vars"], [])
+                self.assertTrue(privacy.set_enabled(True))
+                self.assertTrue(privacy.is_enabled())
+                self.assertEqual(privacy.apply_env({})["DISABLE_TELEMETRY"], "1")
+            finally:
+                if old is None:
+                    os.environ.pop("CODEBUDDY_BRIDGE_PRIVACY", None)
+                else:
+                    os.environ["CODEBUDDY_BRIDGE_PRIVACY"] = old
+
+
+class TestPythonBootstrap(unittest.TestCase):
+    def _fake_python(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+
+    def _resolve(self, home: Path, root: Path, extra=None):
+        env = {"HOME": str(home), "PATH": str(home / "empty-bin")}
+        if extra:
+            env.update(extra)
+        script = '. "$1/bootstrap.sh"; if find_python "$2"; then printf "%s" "$PY"; else exit 1; fi'
+        r = subprocess.run(["/bin/sh", "-c", script, "sh", str(ROOT), str(root)],
+                           capture_output=True, text=True, env=env, timeout=10)
+        return r.returncode, r.stdout.strip()
+
+    def test_discovers_workbuddy_python_without_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            root = Path(td) / "proj"
+            root.mkdir()
+            fake = home / ".workbuddy/binaries/python/versions/3.13.12/bin/python3"
+            self._fake_python(fake)
+            (fake.parent.parent.parent / "current").write_text("3.13.12\n")
+            rc, out = self._resolve(home, root)
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, str(fake))
+
+    def test_discovers_workbuddy_python_without_current_pointer(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            root = Path(td) / "proj"
+            root.mkdir()
+            fake = home / ".workbuddy/binaries/python/versions/3.13.12/python.exe"
+            self._fake_python(fake)
+            rc, out = self._resolve(home, root)
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, str(fake))
+
+    def test_project_runtime_and_override_precedence(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            root = Path(td) / "proj"
+            runtime = root / "runtime/python/bin/python3"
+            self._fake_python(runtime)
+            wb = home / ".workbuddy/binaries/python/versions/3.13.12/bin/python3"
+            self._fake_python(wb)
+            rc, out = self._resolve(home, root)
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, str(runtime))
+            override = Path(td) / "custom-python"
+            self._fake_python(override)
+            rc, out = self._resolve(home, root, {"CODEBUDDY_PYTHON": str(override)})
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, str(override))
 
 
 class TestCliCandidates(unittest.TestCase):

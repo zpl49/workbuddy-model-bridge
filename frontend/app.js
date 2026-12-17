@@ -400,8 +400,39 @@ async function runDiag() {
   }
 }
 
+let PRIVACY_ON = true;
+
+function renderPrivacy() {
+  const b = $('privbtn');
+  b.textContent = PRIVACY_ON ? '已开启 · 点击关闭' : '已关闭 · 点击开启';
+  b.className = PRIVACY_ON ? 'primary' : '';
+  $('privmsg').textContent = PRIVACY_ON ? '仅上传用量' : '允许遥测';
+}
+
+async function loadPrivacy() {
+  try {
+    const d = await (await apiFetch('/api/privacy')).json();
+    PRIVACY_ON = !!d.enabled;
+    renderPrivacy();
+  } catch (e) {}
+}
+
+async function togglePrivacy() {
+  try {
+    const r = await apiFetch('/api/privacy', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: !PRIVACY_ON }),
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error?.message || '保存失败');
+    PRIVACY_ON = !!d.enabled;
+    renderPrivacy();
+  } catch (e) { $('privmsg').textContent = '保存失败'; }
+}
+
 loadConfig();
 loadUpstream();
+loadPrivacy();
 loadStats();
 loadKeyStatus();
 setInterval(loadStats, 5000);

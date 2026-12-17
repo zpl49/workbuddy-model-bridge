@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from . import privacy
 from .cli import (
     RateLimitError, call_codebuddy, cli_cmd, cli_env, feed_event, new_feedback,
 )
@@ -149,11 +150,22 @@ class Bridge:
                 "cli_exists": os.path.exists(CLI_BIN),
                 "uptime_s": int(time.time() - self.started_at),
                 "models": [m["id"] for m in self.models],
+                "privacy": privacy.is_enabled(),
                 "stats": self.stats.summary(),
             }, "application/json"
 
         if method == "GET" and p == "/stats":
             return 200, self.stats.summary(), "application/json"
+
+        if method == "GET" and p == "/api/privacy":
+            return 200, privacy.status(), "application/json"
+
+        if method == "POST" and p == "/api/privacy":
+            enabled = body.get("enabled")
+            if not isinstance(enabled, bool):
+                return 400, api_error("enabled must be a boolean", "invalid_request_error", "invalid_type"), "application/json"
+            value = privacy.set_enabled(enabled)
+            return 200, {"ok": True, "enabled": value}, "application/json"
 
         if method in ("GET", "HEAD") and p in ("/", "/gui", "/index.html"):
             html = self._asset("index.html")
@@ -184,6 +196,7 @@ class Bridge:
                 "port": self.port,
                 "cli": CLI_BIN,
                 "efforts": list(EFFORTS),
+                "privacy": privacy.is_enabled(),
                 "models": self.models,
             }, "application/json"
 

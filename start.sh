@@ -1,16 +1,15 @@
 #!/bin/sh
 # CodeBuddy Bridge launcher (POSIX: macOS / Linux).
-# Uses the bundled Python when present, otherwise falls back to python3.
+# Resolves Python without relying on PATH: CODEBUDDY_PYTHON -> project runtime
+# -> WorkBuddy bundled Python (~/.workbuddy/binaries/python) -> system paths -> PATH.
 # Port drift: tries 15723, then 15724..; live port is recorded in state/bridge.json.
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-PY="$DIR/runtime/python/bin/python3"
-if [ ! -x "$PY" ]; then
-  if command -v python3 >/dev/null 2>&1; then PY=$(command -v python3)
-  elif command -v python >/dev/null 2>&1; then PY=$(command -v python)
-  else
-    echo "[FATAL] no Python 3 found; install python3 or populate runtime/python/" >&2
-    exit 1
-  fi
+. "$DIR/bootstrap.sh"
+if ! find_python "$DIR"; then
+  echo "[FATAL] no Python 3.10+ found." >&2
+  echo "  Set CODEBUDDY_PYTHON, launch WorkBuddy once so its bundled Python is available," >&2
+  echo "  install python3, or place one in runtime/python/." >&2
+  exit 1
 fi
 
 cd "$DIR" || exit 1

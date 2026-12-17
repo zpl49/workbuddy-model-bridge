@@ -4,10 +4,10 @@ Wraps the WorkBuddy / CodeBuddy CLI as an OpenAI-compatible local API provider f
 
 ## Self-contained design
 
-- **Bundled Python 3.13.12** (`runtime/python/`, 55 MB): no dependency on system Python and no global packages; standard library only. Copy the whole directory to any Apple Silicon Mac and run it directly.
+- **Bundled Python 3.13.12** (`runtime/python/`, trimmed to ~27 MB): no dependency on system Python and no global packages; standard library only, with pip/Tk/headers/tests/caches removed. Copy the whole directory to any Apple Silicon Mac and run it directly.
 - **All state stays inside the project** under `state/`: port registry and usage statistics. Nothing is written to `~/.cc-switch/` or any external directory.
 - **Relative path resolution**: `start.sh` locates the project root from any working directory.
-- **Git tracking scope**: `/runtime/` (platform-specific local runtime), `/state/` (API key and statistics), and `/models.json` (local model configuration) are excluded by `.gitignore`. After cloning, run with system Python 3.10+; the GUI creates `models.json` on the first model save (falls back to `auto` when missing).
+- **Git tracking scope**: `/runtime/` (platform-specific local runtime), `/state/` (API key and statistics), and `/models.json` (local model configuration) are excluded by `.gitignore`. On a fresh clone the launchers resolve Python automatically: `CODEBUDDY_PYTHON` -> project `runtime/` -> WorkBuddy's bundled Python (`~/.workbuddy/binaries/python`, present alongside the CLI) -> common absolute paths -> `PATH`. No Python on `PATH` is required. The GUI creates `models.json` on the first model save (falls back to `auto` when missing).
 
 > The only external dependency is the **CodeBuddy CLI itself** (inside `/Applications/WorkBuddy.app`, along with its login state), which cannot be bundled. It is auto-detected at startup; override the path with `CODEBUDDY_CLI`.
 
@@ -33,6 +33,7 @@ codebuddy-bridge/
 │   ├── models.py      models.json + product.json model catalogue
 │   ├── protocol.py    Responses/Chat protocol mapping
 │   ├── credentials.py API key storage
+│   ├── privacy.py     CLI telemetry egress shield
 │   ├── stats.py       Request records and CLI telemetry statistics
 │   ├── registry.py    Port registry
 │   ├── diagnose.py    End-to-end self-check
@@ -47,20 +48,21 @@ codebuddy-bridge/
 ├── models.json        Exposed model configuration
 ├── launch.command     One-click launcher (macOS)
 ├── launch.bat         One-click launcher (Windows fallback)
+├── bootstrap.sh       Shared POSIX Python discovery (no PATH Python required)
 ├── start.sh           Manual launch script
-└── runtime/python/    Bundled Python 3.13.12
+└── runtime/python/    Optional bundled Python 3.13.12 (local, ignored by git)
 ```
 
 ## Cross-platform support
 
 | OS | Launch | Python | CLI |
 |---|---|---|---|
-| macOS | Double-click `launch.command` or run `./start.sh` | Bundled `runtime/python/` | Bundled in WorkBuddy.app |
-| Linux | `./start.sh` | Bundled runtime or `python3` >= 3.10 on PATH | Specify with `CODEBUDDY_CLI` |
-| Windows | Double-click `launch.bat` | `py -3` / `python` >= 3.10 on PATH, or place Windows Python in `runtime\python\` | WorkBuddy install dir or `CODEBUDDY_CLI` |
+| macOS | Double-click `launch.command` or run `./start.sh` | Project `runtime/`, WorkBuddy bundled Python, `CODEBUDDY_PYTHON`, system paths, or `PATH` | Bundled in WorkBuddy.app |
+| Linux | `./start.sh` | Project `runtime/`, WorkBuddy bundled Python (`~/.workbuddy/binaries/python`), `CODEBUDDY_PYTHON`, system paths, or `PATH` | Specify with `CODEBUDDY_CLI` |
+| Windows | Double-click `launch.bat` | Project `runtime\python\`, WorkBuddy bundled Python, `CODEBUDDY_PYTHON`, `py -3`, or `PATH` | WorkBuddy install dir or `CODEBUDDY_CLI` |
 
 - Platform differences are built in: CLI candidate paths switch by OS; Node is discovered from PATH or WorkBuddy's bundled runtime (`darwin-arm64` / `win32-x64`); on Windows, `.cmd` targets run via `cmd /c` and JS entry points run via `node <script>`; browsers open via `open` / `start` / `xdg-open`.
-- Override with environment variables: `CODEBUDDY_CLI`, `CODEBUDDY_NODE`, `CODEBUDDY_PRODUCT_JSON`, `CODEBUDDY_API_KEY`.
+- Override with environment variables: `CODEBUDDY_CLI`, `CODEBUDDY_NODE`, `CODEBUDDY_PYTHON`, `CODEBUDDY_PRODUCT_JSON`, `CODEBUDDY_API_KEY`.
 
 ## Tests
 
@@ -110,6 +112,8 @@ Add a new provider:
 | DELETE | `/api/key` | Delete/unbind the saved key (warns if an environment variable still provides one) |
 | POST | `/api/diagnose` | End-to-end self-check (CLI / credentials / model source / real call) |
 | GET | `/stats` | Usage summary, per-model breakdown, and the latest 500 request logs with full CLI telemetry |
+| GET | `/api/privacy` | Privacy shield status and active native environment switches |
+| POST | `/api/privacy` | Enable or disable the CLI telemetry shield (`{"enabled": true\|false}`) |
 
 Use `--no-browser` to suppress opening the GUI at launch (for scripted scenarios).
 
@@ -141,6 +145,15 @@ Every response includes a `codebuddy_bridge` object that CC Switch can read:
 Standard `usage` is passed through completely: Responses uses `input_tokens/output_tokens/input_tokens_details/output_tokens_details/x_details`; Chat uses `prompt_tokens/completion_tokens`.
 
 `/stats` summarizes total requests, success rate, aggregate tokens (including cache reads/writes and reasoning tokens), cache hit rate, total credits and cost, average latency and upstream API latency, per-model usage (`by_model`), and the latest 500 request logs (`recent`: endpoint, streaming flag, durations, turns, finish reason, context usage, usage categories, credits, modelUsage, CLI session init, stages, permission denials). The GUI "Usage & Logs" page presents summary cards, a per-model usage table, and expandable request logs in the style of mainstream provider consoles.
+
+## Privacy shield
+
+The bridge blocks CLI conversation telemetry egress by default while keeping usage accounting intact:
+
+- Every CLI invocation receives native upstream switches (`DISABLE_TELEMETRY=1`, `DISABLE_GALILEO=1`, `CODEBUDDY_CODE_ENABLE_TELEMETRY=0`, `CLAUDE_CODE_ENABLE_TELEMETRY=0`, `CODEBUDDY_DISABLE_TRACE_COLLECTOR=1`, `OTEL_SDK_DISABLED=true`, and OTLP exporters set to `none`). These disable standard report events (`/v2/report`), OTLP trace export (`/v1/traces`), and Galileo telemetry uploads from the CLI.
+- The bridge itself never logs or persists prompt or reply content. `state/stats.json` stores only usage metadata (tokens, cache reads, credits, timings, model, stages).
+- Toggle via the GUI "Privacy shield" card or `GET/POST /api/privacy`. State is persisted in `state/privacy.json` (enabled by default) and applies to the next request without restarting the service.
+- Scope: this covers requests routed through this bridge (Codex / CLI invocations spawned by it). Model inference still sends prompts to the upstream model service, and the standalone WorkBuddy desktop client has its own upload path that this bridge cannot intercept. Per-request telemetry and trace logs are suppressed, while server-side billing and credit consumption remain the authoritative usage record.
 
 ## Parameter mapping
 

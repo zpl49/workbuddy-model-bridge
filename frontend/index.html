@@ -44,6 +44,15 @@
 </section>
 
 <section class="card">
+  <h2>隐私防护</h2>
+  <div class="bar">
+    <button id="privbtn" class="primary" onclick="togglePrivacy()">…</button>
+    <span class="muted" id="privmsg"></span>
+  </div>
+  <p class="tip">拦截本桥接 CLI 的对话遥测上传，仅保留消耗；不覆盖 WorkBuddy 桌面端</p>
+</section>
+
+<section class="card">
   <h2>自检</h2>
   <div class="bar"><button class="primary" onclick="runDiag()">测试</button><span class="muted" id="diagmsg"></span></div>
   <div id="diagbox"></div>

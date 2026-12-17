@@ -20,14 +20,22 @@ echo.
 
 REM ---- stage 0: environment check ----
 echo [0] environment
+REM Python resolution: CODEBUDDY_PYTHON -> project runtime -> WorkBuddy bundled
+REM Python -> py launcher -> PATH. Works without Python on PATH.
 set "PYEXE="
-if exist "%DIR%runtime\python\bin\python.exe" set "PYEXE=%DIR%runtime\python\bin\python.exe"
+if defined CODEBUDDY_PYTHON if exist "%CODEBUDDY_PYTHON%" set "PYEXE=%CODEBUDDY_PYTHON%"
+if not defined PYEXE if exist "%DIR%runtime\python\bin\python.exe" set "PYEXE=%DIR%runtime\python\bin\python.exe"
 if not defined PYEXE if exist "%DIR%runtime\python\python.exe" set "PYEXE=%DIR%runtime\python\python.exe"
+if not defined PYEXE if exist "%USERPROFILE%\.workbuddy\binaries\python\versions\current\bin\python.exe" set "PYEXE=%USERPROFILE%\.workbuddy\binaries\python\versions\current\bin\python.exe"
+if not defined PYEXE for /d %%d in ("%USERPROFILE%\.workbuddy\binaries\python\versions\*") do (
+  if not defined PYEXE if exist "%%d\bin\python.exe" set "PYEXE=%%d\bin\python.exe"
+  if not defined PYEXE if exist "%%d\python.exe" set "PYEXE=%%d\python.exe"
+)
 if not defined PYEXE for /f "delims=" %%i in ('py -3 -c "import sys;print(sys.executable)" 2^>nul') do if not defined PYEXE set "PYEXE=%%i"
 if not defined PYEXE for /f "delims=" %%i in ('where python.exe 2^>nul ^| findstr /v /i "WindowsApps"') do if not defined PYEXE set "PYEXE=%%i"
 
 if not defined PYEXE (
-  echo   [FATAL] Python not found. Install Python 3.10+ or put a Windows Python in runtime\python\.
+  echo   [FATAL] Python 3.10+ not found. Launch WorkBuddy once, set CODEBUDDY_PYTHON, install Python, or put one in runtime\python\.
   goto :fail
 )
 

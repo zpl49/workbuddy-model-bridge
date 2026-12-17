@@ -18,7 +18,7 @@ IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 
 # Bump when frontend assets change; used as a cache-busting key.
-GUI_BUILD = "20261218b"
+GUI_BUILD = "20261218c"
 
 REGISTRY_FILE = Path(os.environ.get("CODEBUDDY_BRIDGE_REGISTRY", str(STATE_DIR / "bridge.json")))
 STATS_FILE = Path(os.environ.get("CODEBUDDY_BRIDGE_STATE", str(STATE_DIR / "stats.json")))
