@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
+<meta http-equiv="Pragma" content="no-cache">
+<meta http-equiv="Expires" content="0">
+<title>CodeBuddy Bridge</title>
+<link rel="stylesheet" href="/style.css?v=__GUI_BUILD__">
+</head>
+<body>
+<header>
+  <h1>CodeBuddy Bridge</h1>
+  <span class="badge" id="status">…</span>
+  <span class="badge" id="port">—</span>
+  <span class="spacer"></span>
+  <span class="badge">state/bridge.json</span>
+</header>
+<div class="wrap">
+
+<section class="card">
+  <h2>接入信息</h2>
+  <div class="grid">
+    <label>Base URL</label><div class="val"><span id="base_url">—</span><button class="copy" onclick="copyField('base_url')">复制</button></div>
+    <label>Chat</label><div class="val"><span id="ep_chat">—</span><button class="copy" onclick="copyField('ep_chat')">复制</button></div>
+    <label>Responses</label><div class="val"><span id="ep_resp">—</span><button class="copy" onclick="copyField('ep_resp')">复制</button></div>
+    <label>API Key</label><div class="val"><span>local-bridge</span><button class="copy" onclick="copyRaw('local-bridge')">复制</button></div>
+    <label>协议</label><div class="val"><span>responses / chat_completions</span></div>
+    <label>CLI</label><div class="val"><span id="cli">—</span></div>
+  </div>
+  <p class="tip">端口漂移时自动更新</p>
+</section>
+
+<section class="card">
+  <h2>凭证</h2>
+  <div class="bar">
+    <input type="password" id="apikey" class="grow" placeholder="API Key">
+    <button class="primary" onclick="saveKey()">保存</button>
+    <button id="keytoggle" onclick="toggleKey()">显示</button>
+    <button class="danger" onclick="deleteKey()">删除</button>
+  </div>
+  <p class="tip" id="keystatus">…</p>
+</section>
+
+<section class="card">
+  <h2>自检</h2>
+  <div class="bar"><button class="primary" onclick="runDiag()">测试</button><span class="muted" id="diagmsg"></span></div>
+  <div id="diagbox"></div>
+  <p class="tip">CLI → 凭证 → 模型源 → 实际调用</p>
+</section>
+
+<section class="card">
+  <h2>模型</h2>
+  <div class="bar">
+    <select id="upstream"><option value="">加载中…</option></select>
+    <button class="primary" onclick="addFromUpstream()">加入</button>
+    <span class="spacer"></span>
+    <button onclick="loadUpstream()">刷新</button>
+  </div>
+  <p class="tip" id="srcnote">…</p>
+  <table>
+    <thead><tr><th style="width:22%">显示名</th><th style="width:26%">模型 ID</th><th style="width:24%">CLI --model</th><th style="width:16%">上下文</th><th></th></tr></thead>
+    <tbody id="modelsbody"></tbody>
+  </table>
+  <div class="bar" style="margin-top:14px"><button class="primary" onclick="saveModels()">保存</button><span class="muted" id="msg"></span></div>
+</section>
+
+<section class="card" id="usage">
+  <div class="sec-head">
+    <h2>用量与日志</h2>
+    <span class="muted" id="statsmeta"></span>
+    <span class="spacer"></span>
+    <button onclick="loadStats()">刷新</button>
+  </div>
+  <div class="stat" id="statsbox"><div class="tile"><span>加载中</span></div></div>
+
+  <h3 class="sub">模型用量</h3>
+  <div class="tbl-wrap">
+    <table class="usage-table">
+      <thead><tr>
+        <th>模型</th><th class="num">请求</th><th class="num">失败</th>
+        <th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th>
+        <th class="num">命中率</th><th class="num">Credits</th><th class="num">成本</th><th class="num">均延迟</th>
+      </tr></thead>
+      <tbody id="modelstats"><tr><td colspan="10" class="empty">暂无数据</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="log-head">
+    <h3 class="sub">请求日志</h3>
+    <span class="spacer"></span>
+    <select id="logstatus" onchange="renderLogs()">
+      <option value="all">全部状态</option>
+      <option value="ok">成功</option>
+      <option value="error">失败</option>
+    </select>
+    <input id="logsearch" placeholder="模型 / ID / 接口" oninput="renderLogs()">
+  </div>
+  <div class="tbl-wrap">
+    <table class="usage-table log-table">
+      <thead><tr>
+        <th>时间</th><th>模型</th><th>接口</th><th>状态</th>
+        <th class="num">延迟</th><th class="num">输入</th><th class="num">输出</th>
+        <th class="num">缓存</th><th class="num">Credits</th><th></th>
+      </tr></thead>
+      <tbody id="logbody"><tr><td colspan="10" class="empty">暂无日志</td></tr></tbody>
+    </table>
+  </div>
+  <p class="tip" id="lognote"></p>
+</section>
+
+</div>
+<script>window.BRIDGE_BUILD = '__GUI_BUILD__';</script>
+<script src="/app.js?v=__GUI_BUILD__"></script>
+</body>
+</html>

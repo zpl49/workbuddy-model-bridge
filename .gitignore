@@ -1,0 +1,40 @@
+# Local platform-specific runtime (bundled Python, ~53 MB, not source)
+/runtime/
+
+# Local state: API key, logs, stats, port registry
+/state/
+
+# Local model selection edited by the GUI (defaults to auto model)
+/models.json
+/models.json.tmp
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+
+# Logs and temp files
+*.log
+*.tmp
+*.bak
+
+# OS metadata
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local secrets / environment overrides
+.env
+.env.*

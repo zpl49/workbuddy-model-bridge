@@ -1,0 +1,1 @@
+"""CodeBuddy Bridge backend package."""
