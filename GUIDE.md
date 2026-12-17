@@ -62,7 +62,7 @@ export CODEBUDDY_API_KEY="your-api-key"
 
 For mainland China accounts the script sets `CODEBUDDY_INTERNET_ENVIRONMENT=internal` automatically.
 
-**Verify:** send a request after startup; a normal reply means authentication works. A 502 containing `API Key 无效` means the key is wrong and must be reconfigured.
+**Verify:** send a request after startup; a normal reply means authentication works. A 502 containing `API Key invalid` means the key is wrong and must be reconfigured.
 
 ## Phase 2 · Start the bridge
 
