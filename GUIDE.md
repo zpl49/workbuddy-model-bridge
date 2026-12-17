@@ -1,108 +1,108 @@
-# CodeBuddy Bridge 操作全流程指南
+# CodeBuddy Bridge Operations Guide
 
-从拿到工程到日常使用，照着走即可。全程约 10 分钟（不含 CLI 登录）。
+End-to-end walkthrough from getting the project to daily use. About 10 minutes in total (excluding CLI login).
 
 ---
 
-## 链路总览
+## Connection overview
 
 ```
 Codex
-  └─ openai_base_url → http://127.0.0.1:15721/v1   (CC Switch, 已有)
-       └─ 路由到 codebuddy-bridge 供应商
-            └─ http://127.0.0.1:15723/v1            (本工程桥接)
+  └─ openai_base_url → http://127.0.0.1:15721/v1   (CC Switch, already configured)
+       └─ routes to the codebuddy-bridge provider
+            └─ http://127.0.0.1:15723/v1            (this bridge)
                  └─ codebuddy -p --output-format stream-json
-                      └─ WorkBuddy 账号额度 + 模型
+                      └─ WorkBuddy account quota + models
 ```
 
-**关键**：Codex 侧不用改 `openai_base_url`，它已经指向 CC Switch。你只在 CC Switch 里加一个供应商，模型选择仍在 Codex 里做。
+**Key point**: Codex does not need a new `openai_base_url`; it already points to CC Switch. Add one provider in CC Switch, and keep choosing models in Codex.
 
 ---
 
-## 阶段 0 · 确认环境（1 分钟）
+## Phase 0 · Check the environment (1 minute)
 
 ```bash
-# 工程路径
+# Project path
 cd /Users/frank/Work/codebuddy-bridge
 
-# 内置 Python 能跑
+# Bundled Python works
 ./runtime/python/bin/python3 -V
-# 期望: Python 3.13.12
+# Expected: Python 3.13.12
 
-# CLI 本体在
+# CLI binary exists
 ls /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy
 ```
 
-两项都 OK 再往下。
+Proceed only when both checks pass.
 
 ---
 
-## 阶段 1 · API Key 凭证（首次配置一次）
+## Phase 1 · API key credentials (one-time setup)
 
-桥接用 **CodeBuddy API Key** 认证，不用扫码登录。首次双击 `launch.command` 时，脚本会提示你粘贴 API Key，保存到 `state/api-key.txt`（权限 600），之后每次启动自动读取，无需再管。
+The bridge authenticates with a **CodeBuddy API Key**; no QR login is needed. On the first run of `launch.command`, the script prompts you to paste the key and saves it to `state/api-key.txt` (mode 600), then reads it automatically on every later launch.
 
-**如何拿到 API Key：**
+**How to get an API key:**
 
-1. 浏览器打开 https://copilot.tencent.com/profile/ 并登录（用你的 WorkBuddy 账号）
-2. 在页面里找到「API Key」/「访问密钥」区域，创建或复制一个 Key
-3. 首次运行脚本时粘贴进去即可
+1. Open https://copilot.tencent.com/profile/ in a browser and sign in with your WorkBuddy account.
+2. Find the "API Key" / "Access Key" section and create or copy a key.
+3. Paste it when the launcher prompts on first run.
 
-如果已有 Key，也可以直接写到文件里，跳过交互：
+If you already have a key, write it directly to skip the prompt:
 
 ```bash
-printf '你的APIKey' > /path/to/codebuddy-bridge/state/api-key.txt
+printf 'your-api-key' > /path/to/codebuddy-bridge/state/api-key.txt
 chmod 600 /path/to/codebuddy-bridge/state/api-key.txt
 ```
 
-或用环境变量（优先级高于文件）：
+Or use an environment variable (it takes precedence over the file):
 
 ```bash
-export CODEBUDDY_API_KEY="你的APIKey"
+export CODEBUDDY_API_KEY="your-api-key"
 ```
 
-中国版账号脚本会自动设 `CODEBUDDY_INTERNET_ENVIRONMENT=internal`，不用手动配。
+For mainland China accounts the script sets `CODEBUDDY_INTERNET_ENVIRONMENT=internal` automatically.
 
-**验证：** 启动后发一个请求，若返回正常内容即认证成功；若 502 且错误含 `API Key 无效`，说明 Key 不对，重新配置即可。
+**Verify:** send a request after startup; a normal reply means authentication works. A 502 containing `API Key 无效` means the key is wrong and must be reconfigured.
 
-## 阶段 2 · 启动桥接服务
+## Phase 2 · Start the bridge
 
-**推荐：双击 `launch.command`**（macOS）。它自动做阶段 0 环境检查 + **阶段 1 登录（自动）** + 启动服务 + 回显日志，并在浏览器弹出管理 GUI。日志同时写入 `state/bridge.log`。
+**Recommended: double-click `launch.command`** (macOS). It performs the Phase 0 environment checks, handles Phase 1 authentication automatically, starts the service, mirrors logs to the terminal, and opens the admin GUI in the browser. Logs are also appended to `state/bridge.log`.
 
-登录是自动的：脚本检测到 CLI 未登录时，会弹一个 Terminal 窗口跑 `/login`，你在里面扫码授权即可。脚本每 5 秒轮询，登录成功后自动继续启动服务（最多等 300 秒，可用 `CODEBUDDY_LOGIN_WAIT` 调整）。如果系统不允许脚本弹终端（权限限制），脚本会打印登录命令让你手动粘贴，然后继续等待检测。登录只需一次，CLI 之后会记住。
+Authentication is automatic: when the script detects an unauthenticated CLI, it opens a Terminal window running `/login` for QR authorization and polls every 5 seconds, starting the service as soon as login succeeds (up to 300 seconds; adjust with `CODEBUDDY_LOGIN_WAIT`). If the OS blocks launching Terminal (permission restrictions), the script prints the login command for manual execution and keeps polling. Login is required only once; the CLI remembers it afterwards.
 
-手动方式：
+Manual start:
 
 ```bash
 cd /Users/frank/Work/codebuddy-bridge
 ./start.sh
 ```
 
-正常输出：
+Expected output:
 
 ```
 [INFO] bridge listening on 127.0.0.1:15723 (...)
 [INFO] GUI: http://127.0.0.1:15723/
 ```
 
-启动后**自动弹出管理界面**。没弹就手动访问日志里那个 GUI 地址。
+The admin GUI opens automatically after startup. If it does not, open the GUI URL printed in the log.
 
-**保持这个终端窗口开着**。服务在前台运行，Ctrl-C 停止。
+**Keep this terminal window open.** The service runs in the foreground; press Ctrl-C to stop it.
 
-### 管理 GUI 能做什么
+### What the admin GUI provides
 
-进程拉起后浏览器自动打开 `http://127.0.0.1:<当前端口>/`，一页式管理：
+The browser opens `http://127.0.0.1:<current-port>/` on launch:
 
-- **API 接入信息**：Base URL、Chat/Responses 端点、API Key、协议——都带一键复制，直接填进 CC Switch
-- **凭证**：直接粘贴 CodeBuddy API Key 保存，写入 `state/api-key.txt`（权限 600），不用碰终端；点「删除/解绑」可清除 Key、解除关联后重新填写（若 Key 来自环境变量，会提示需从启动环境移除）
-- **全链路自检**：点「一键测试」，逐项检查 CLI 本体 → Node → 凭证 → 模型源 → 暴露模型 → **真实模型调用**。全绿即等价于一个可用 API 供应商，红项给修复提示
-- **模型配置**：默认只有 `auto` 一个模型；从 WorkBuddy `product.json` 下拉全部模型（实测 42 个）自行加入，改动只写 `models.json`，编辑对外 ID / CLI model 值 / 上下文窗口，点「保存配置」即写入 `models.json` 并同步注册表
-- **用量与日志**：总请求/成功率/Token/缓存命中率/Credits/平均延迟汇总卡片，分模型用量表，请求日志（状态筛选、搜索、点击展开完整遥测：usage 构成、阶段 stages、modelUsage、CLI init、结束原因、上下文用量、Credits），每 5 秒刷新
+- **API connection info**: Base URL, Chat/Responses endpoints, API Key, and protocol, each with one-click copy for CC Switch.
+- **Credentials**: Paste and save the CodeBuddy API Key directly to `state/api-key.txt` (mode 600) without touching the terminal. "Delete/Unbind" clears the key and disconnects it; if the key comes from an environment variable, the GUI warns that it must be removed from the launch environment before re-entering a new key.
+- **End-to-end self-check**: Click "Test" to check CLI binary -> Node -> credentials -> model source -> exposed models -> **real model call**. All green means the setup is equivalent to a working API provider; failed checks include remediation hints.
+- **Model configuration**: Only the `auto` model exists by default. Pick any model from the WorkBuddy `product.json` catalogue (~42 models) to add, edit the public ID / CLI model value / context window, and click "Save" to write `models.json` and refresh the registry.
+- **Usage & Logs**: Summary cards for total requests, success rate, tokens, cache hit rate, credits, and average latency; a per-model usage table; and a request log with status filtering, search, and expandable full telemetry (usage breakdown, stages, modelUsage, CLI init, finish reason, context usage, credits). Refreshes every 5 seconds.
 
-GUI 显示的 Base URL 会随端口漂移自动更新，不用手改。API Key 保存后自检会自动跑一遍。
+The Base URL shown in the GUI updates automatically when the port drifts. Saving an API key triggers a self-check automatically.
 
-### 端口漂移说明
+### Port drift
 
-如果 15723 被占用，服务自动顺延到 15724、15725…（最多试 20 个）。当前地址写在：
+If 15723 is occupied, the service tries 15724, 15725, and so on (up to 20 ports). The current address is stored in:
 
 ```bash
 cat state/bridge.json
@@ -117,56 +117,56 @@ cat state/bridge.json
 }
 ```
 
-**CC Switch 里填 base_url 时读这个文件，别写死端口。**
+**Read this file when configuring the CC Switch base URL; do not hard-code the port.**
 
-### 后台常驻（可选）
+### Run in the background (optional)
 
-想关掉终端也运行，用 LaunchAgent。这是改系统配置，需要你确认后我再做。
+To keep the service running after closing the terminal, use a LaunchAgent. This modifies system configuration and requires explicit confirmation before setup.
 
-### 快速自检
+### Quick health check
 
-另开一个终端：
+Open another terminal:
 
 ```bash
 curl --noproxy '*' -s http://127.0.0.1:15723/health | python3 -m json.tool
 ```
 
-看 `status: ok`、`cli_exists: true`。
+Check for `status: ok` and `cli_exists: true`.
 
 ---
 
-## 阶段 3 · CC Switch 接入（GUI 操作）
+## Phase 3 · Add the provider in CC Switch (GUI)
 
-打开 CC Switch，新增一个 codex 供应商：
+Open CC Switch and add a new Codex provider:
 
-| 字段 | 填什么 |
+| Field | Value |
 |---|---|
-| 名称 | `codebuddy-bridge`（随意） |
-| Base URL | `http://127.0.0.1:15723/v1`（漂移时读 `state/bridge.json`） |
-| API Key | 任意非空字符串，如 `local-bridge`（桥接不校验，CLI 走登录态） |
-| 协议 | `responses`（Codex 用这个）或 `chat_completions` |
-| 模型列表 | `auto`, `deepseek-v3-2-volc`, `glm-5.1`, `kimi-k2.5`, `minimax-m2.7`, `glm-5v-turbo`, `glm-5.0`, `glm-4.7` |
+| Name | `codebuddy-bridge` (any name) |
+| Base URL | `http://127.0.0.1:15723/v1` (use `state/bridge.json` if the port drifts) |
+| API Key | Any non-empty string such as `local-bridge` (the bridge does not validate it; the CLI uses its own credentials) |
+| Protocol | `responses` (for Codex) or `chat_completions` |
+| Model list | `auto`, `deepseek-v3-2-volc`, `glm-5.1`, `kimi-k2.5`, `minimax-m2.7`, `glm-5v-turbo`, `glm-5.0`, `glm-4.7` |
 
-模型清单也可以让 CC Switch 从 `GET /v1/models` 自动拉取。要加模型就编辑 `models.json`。
+CC Switch can also fetch the model list from `GET /v1/models`. To add models, edit `models.json`.
 
-**注意**：这一步是在 CC Switch 里新增，不要动现有的 aihubmix / codex-official 供应商。
+**Note**: add a new provider only; do not modify the existing aihubmix / codex-official providers.
 
 ---
 
-## 阶段 4 · Codex 切换模型
+## Phase 4 · Switch models in Codex
 
-Codex 侧不用改 base_url。在 Codex 的模型选择器里，选你刚加的供应商下的模型。
+Codex does not need a base URL change. Pick a model from the newly added provider in the Codex model selector.
 
-或者编辑 `~/.codex/config.toml` 顶层：
+Alternatively edit the top-level values in `~/.codex/config.toml`:
 
 ```toml
-model = "ccs-codebuddy-bridge/auto"   # 模型名前缀以 CC Switch 实际生成的为准
+model = "ccs-codebuddy-bridge/auto"   # use the prefix actually generated by CC Switch
 model_reasoning_effort = "high"
 ```
 
-推理强度会映射到 CLI 的 `--effort`：
+Reasoning effort maps to the CLI `--effort` flag:
 
-| Codex 传入 | CLI 档位 |
+| Codex input | CLI level |
 |---|---|
 | minimal / none | minimal |
 | low | low |
@@ -178,44 +178,44 @@ model_reasoning_effort = "high"
 
 ---
 
-## 阶段 5 · 端到端验证
+## Phase 5 · End-to-end verification
 
-### 5.1 直接打桥接
+### 5.1 Call the bridge directly
 
 ```bash
 curl --noproxy '*' -sS http://127.0.0.1:15723/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"auto","messages":[{"role":"user","content":"说一个字"}],"reasoning_effort":"low"}'
+  -d '{"model":"auto","messages":[{"role":"user","content":"say one word"}],"reasoning_effort":"low"}'
 ```
 
-成功响应里应有：
+A successful response should include:
 
-- `choices[0].message.content` —— 模型回复
-- `usage.prompt_tokens_details.cached_tokens` —— 缓存命中数
-- `codebuddy_bridge.cache_hit_rate_pct` —— 缓存命中率
-- `codebuddy_bridge.total_cost_usd` —— 成本
-- `codebuddy_bridge.credits` / `credit_status` —— WorkBuddy 积分消耗
-- `codebuddy_bridge.context_used` / `finish_reason` / `usage_by_category` —— 上下文用量、结束原因、上下文构成
+- `choices[0].message.content` — model reply
+- `usage.prompt_tokens_details.cached_tokens` — cached token count
+- `codebuddy_bridge.cache_hit_rate_pct` — cache hit rate
+- `codebuddy_bridge.total_cost_usd` — cost
+- `codebuddy_bridge.credits` / `credit_status` — WorkBuddy credit consumption
+- `codebuddy_bridge.context_used` / `finish_reason` / `usage_by_category` — context usage, finish reason, and context composition
 
-### 5.2 经 CC Switch 打
+### 5.2 Call through CC Switch
 
 ```bash
 curl --noproxy '*' -sS http://127.0.0.1:15721/v1/responses \
   -H "Content-Type: application/json" \
-  -d '{"model":"<CC Switch 里显示的完整模型名>","input":"说一个字"}'
+  -d '{"model":"<full model name shown in CC Switch>","input":"say one word"}'
 ```
 
-### 5.3 看统计报告
+### 5.3 Inspect the statistics report
 
 ```bash
 curl --noproxy '*' -s http://127.0.0.1:15723/stats | python3 -m json.tool
 ```
 
-里面有价值段：`success_rate_pct`、`cache_hit_rate_pct`、`total_cost_usd`、`total_credits`、`avg_latency_ms`、`avg_api_latency_ms`、`aggregate_usage`、`by_model`（分模型用量）、`recent`（最近 500 条完整遥测日志）。GUI 的「用量与日志」同样可见。
+Useful fields: `success_rate_pct`, `cache_hit_rate_pct`, `total_cost_usd`, `total_credits`, `avg_latency_ms`, `avg_api_latency_ms`, `aggregate_usage`, `by_model` (per-model usage), and `recent` (latest 500 full telemetry logs). The GUI "Usage & Logs" page shows the same data.
 
-### 5.4 真实验证
+### 5.4 Real-world verification
 
-去 Codex 发一条消息。然后看桥接终端的日志，应该出现：
+Send a message from Codex. The bridge terminal should log a line like:
 
 ```
 [INFO] cb_xxxx model=auto effort=low in=123 cache=45 out=67 cost=$0.000xxx 3400ms
@@ -223,56 +223,56 @@ curl --noproxy '*' -s http://127.0.0.1:15723/stats | python3 -m json.tool
 
 ---
 
-## 日常使用
+## Daily use
 
-### 启动 / 停止
+### Start / stop
 
 ```bash
-./start.sh          # 启动（前台）
-Ctrl-C              # 停止
+./start.sh          # Start in foreground
+Ctrl-C              # Stop
 ```
 
-### 改模型清单
+### Change the model list
 
-两种方式，都不用改代码：
+Two options, neither requires code changes:
 
-- **GUI（推荐）**：在管理界面下拉上游模型 → 加入 → 编辑 → 点「保存配置」，即时生效
-- **手改文件**：编辑 `models.json` 后需重启服务（启动时加载）
+- **GUI (recommended)**: select an upstream model from the dropdown, add it, edit fields, and click "Save". Changes take effect immediately.
+- **Edit the file manually**: edit `models.json`, then restart the service (it loads on startup).
 
-保存后到 CC Switch 刷新模型列表即可看到新模型。
+After saving, refresh the model list in CC Switch to see the new models.
 
 ```json
-{"id": "对外名", "real_model": "CLI --model 值", "context_window": 200000,
- "capabilities": ["chat","tools"], "name": "显示名"}
+{"id": "public-name", "real_model": "cli --model value", "context_window": 200000,
+ "capabilities": ["chat","tools"], "name": "Display Name"}
 ```
 
-`real_model: null` 表示不传 `--model`，用 CLI 默认。
+`real_model: null` omits `--model` and uses the CLI default.
 
-改完重启服务，再在 CC Switch 里刷新模型列表。
+Restart the service after editing, then refresh the model list in CC Switch.
 
-### 看用量
+### View usage
 
-- 实时：`curl --noproxy '*' -s http://127.0.0.1:15723/stats`
-- 持久：`state/stats.json`（含 credits、上下文构成、阶段、init 等全部 CLI 原生遥测）
-- WorkBuddy 后台：看账号额度（这是真实扣费口径）
+- Live: `curl --noproxy '*' -s http://127.0.0.1:15723/stats`
+- Persisted: `state/stats.json` (includes credits, context composition, stages, init, and all other native CLI telemetry)
+- WorkBuddy dashboard: account quota (the authoritative billing view)
 
 ---
 
-## 故障排查
+## Troubleshooting
 
-| 现象 | 原因 | 处理 |
+| Symptom | Cause | Fix |
 |---|---|---|
-| 502 `Authentication required` | CLI 没登录 | 做阶段 1 |
-| 502 `CLI call failed after 3 attempts` | CLI 路径错 / 崩溃 | 看 `/health` 的 `cli_exists`；用 `CODEBUDDY_CLI` 指定路径 |
-| 端口连不上 | 端口漂移了 | 读 `state/bridge.json` 取当前端口 |
-| 上游 502 Bad Gateway | 本地代理劫持 | 桥接已清代理变量；检查 Clash 是否把 15723 也代理了 |
-| 缓存命中率 0 | 每次 prompt 完全不同 | 正常现象；检查是否用了 `NO_PROXY` 导致链路绕路 |
-| 响应慢 | 每次起 CLI 进程 | 固有限制，无 token 级流式 |
-| 成本显示 0 | CLI 的 result 事件没带 cost | 看 `codebuddy_bridge.duration_ms`；成本以 WorkBuddy 后台为准 |
+| 502 `Authentication required` | CLI is not logged in | Complete Phase 1 |
+| 502 `CLI call failed after 3 attempts` | Wrong CLI path / crash | Check `cli_exists` in `/health`; set the path with `CODEBUDDY_CLI` |
+| Port unreachable | The port drifted | Read `state/bridge.json` for the current port |
+| Upstream 502 Bad Gateway | Local proxy hijacking | The bridge strips proxy variables; check whether Clash also proxies port 15723 |
+| Cache hit rate 0 | Every prompt is different | Expected; check `NO_PROXY` to ensure traffic is not detoured |
+| Slow responses | Each request starts a CLI process | Inherent limitation; streaming is not token-by-token |
+| Cost shows 0 | CLI `result` event had no cost | Check `codebuddy_bridge.duration_ms`; use the WorkBuddy dashboard for billing |
 
-### 查日志
+### Inspect logs
 
-桥接终端直接看。要更详细：
+Watch the bridge terminal directly. For more verbose diagnostics:
 
 ```bash
 CODEBUDDY_BRIDGE_RETRIES=4 ./start.sh
@@ -280,51 +280,51 @@ CODEBUDDY_BRIDGE_RETRIES=4 ./start.sh
 
 ---
 
-## 迁移到新机器
+## Migrating to a new machine
 
-1. 整个 `codebuddy-bridge/` 目录拷过去（55M+）
-2. 确认目标机器是 arm64 Mac
-3. 目标机器装好 WorkBuddy 并登录 CLI（阶段 1）
-4. `./start.sh`
-5. CC Switch 里重配供应商地址
+1. Copy the entire `codebuddy-bridge/` directory (55 MB+).
+2. Confirm the target is an Apple Silicon Mac.
+3. Install WorkBuddy on the target and log in to the CLI (Phase 1).
+4. Run `./start.sh`.
+5. Reconfigure the provider address in CC Switch.
 
-Python 不用装，直接用 `runtime/python/bin/python3`。
-
----
-
-## 边界与限制
-
-- **CLI 本体不可移植**：在 `/Applications/WorkBuddy.app` 里，登录态也在那。这是唯一外部依赖。
-- **对外协议对齐真实供应商**：抓了 aihubmix 的真实 Responses 流逐字段对照。SSE 四行格式（`id`/`event`/`:HTTP_STATUS/200`/`data`）、完整响应字段、usage 用 `input_tokens/output_tokens/*_details/x_details`、标准错误对象、限流返回 429 —— 全部与真实供应商一致。Codex 靠 `event:` 行分发事件，这是之前重连的根因。
-- **流式**：`/v1/responses` 支持 SSE 流，事件名/结构与真实供应商一致，以 `response.completed` 收尾。reasoning 模式会返回 reasoning item（含 summary）。
-- **成本口径**：`total_cost_usd` 是 CLI 上报的估算，真实扣费看 WorkBuddy 后台。
-- **限流是按模型计的**：某模型报 429 时，换其他已授权模型通常可继续（GUI 全链路自检会明确报出限流和重置时间）。
-- **不碰现有配置**：本工程不改 Codex 的 `config.toml`、不改 CC Switch 现有供应商。接入动作由你确认后执行。
+No Python installation is needed; use `runtime/python/bin/python3`.
 
 ---
 
-## 快速命令卡
+## Boundaries and limitations
+
+- **The CLI binary is not portable**: it lives inside `/Applications/WorkBuddy.app` along with its login state. That is the only external dependency.
+- **Protocol aligned with real providers**: a real aihubmix Responses stream was captured and compared field by field. The bridge implements the four-line SSE format (`id` / `event` / `:HTTP_STATUS/200` / `data`), complete response fields, Responses-style usage (`input_tokens/output_tokens/*_details/x_details`), standard error objects, and HTTP 429 for rate limits. Codex dispatches on the `event:` line, which was the root cause of earlier reconnect loops.
+- **Streaming**: `/v1/responses` supports SSE with the same event names and structure as real providers and terminates with `response.completed`. Reasoning mode returns a reasoning item with a summary.
+- **Cost accounting**: `total_cost_usd` is an estimate reported by the CLI; actual billing is shown in the WorkBuddy dashboard.
+- **Rate limits are per model**: when one model returns 429, switching to another accessible model usually continues; the GUI self-check reports the limit and reset time explicitly.
+- **Existing configurations are left untouched**: this project does not modify Codex `config.toml` or existing CC Switch providers. Integration changes are executed only after confirmation.
+
+---
+
+## Quick reference
 
 ```bash
 DIR=/Users/frank/Work/codebuddy-bridge
 
-# 启动
+# Start
 cd $DIR && ./start.sh
 
-# 健康检查
+# Health check
 curl --noproxy '*' -s http://127.0.0.1:15723/health | python3 -m json.tool
 
-# 当前端口
+# Current port
 cat $DIR/state/bridge.json | grep -E '"port"|"base_url"'
 
-# 用量报告
+# Usage report
 curl --noproxy '*' -s http://127.0.0.1:15723/stats | python3 -m json.tool
 
-# 测试请求
+# Test request
 curl --noproxy '*' -sS http://127.0.0.1:15723/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}'
 
-# CLI 登录状态
+# CLI auth status
 /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy auth status
 ```
