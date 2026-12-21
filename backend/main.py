@@ -5,14 +5,14 @@ import os
 import signal
 import sys
 
-from .config import CLI_BIN
+from .config import UPSTREAM_URL
 from .registry import write_registry
 from .server import Bridge
 from .util import log
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(prog="codebuddy-bridge")
+    parser = argparse.ArgumentParser(prog="workbuddy-model-bridge")
     parser.add_argument("--port", type=int, default=15723)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--timeout", type=int, default=300)
@@ -57,7 +57,7 @@ async def main() -> None:
     bridge.port = port
     bridge.base_url = f"http://127.0.0.1:{port}/v1"
     write_registry(port, os.getpid(), [m["id"] for m in bridge.models])
-    log(f"listening on {args.host}:{port} (cli={CLI_BIN} exists={os.path.exists(CLI_BIN)})")
+    log(f"listening on {args.host}:{port} (mode=upstream url={UPSTREAM_URL})")
 
     gui_url = f"http://127.0.0.1:{port}/"
     log(f"GUI: {gui_url}")

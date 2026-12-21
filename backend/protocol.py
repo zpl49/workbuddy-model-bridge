@@ -1,118 +1,6 @@
-"""OpenAI / Responses protocol mapping: request parsing, response shapes, usage."""
+"""OpenAI response shapes, usage formats and SSE encoding."""
 import json
 import time
-from typing import Any, Optional
-
-from .config import EFFORTS
-
-# Internal tags Codex injects into input; not part of the real user request.
-_INTERNAL_TAGS = (
-    "<turn_aborted>",
-    "<environment_context>",
-    "<skills_instructions>",
-    "<app-context>",
-    "<permissions_instructions>",
-    "<collaboration_instructions>",
-)
-
-_EFFORT_ALIASES = {
-    "minimal": "minimal", "none": "minimal",
-    "low": "low",
-    "medium": "medium", "med": "medium",
-    "high": "high",
-    "xhigh": "xhigh", "higher": "xhigh",
-    "max": "max",
-    "ultracode": "ultracode",
-}
-
-
-def content_text(content: Any) -> str:
-    """Extract plain text from a message content field (str or part list)."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for block in content:
-            if isinstance(block, dict):
-                text = block.get("text") or block.get("input_text") or ""
-                if text:
-                    parts.append(str(text))
-        return "\n".join(parts)
-    return "" if content is None else str(content)
-
-
-def is_internal_noise(text: str) -> bool:
-    stripped = text.strip()
-    return any(stripped.startswith(tag) for tag in _INTERNAL_TAGS)
-
-
-def extract_messages(body: dict) -> tuple[Optional[str], str]:
-    """Split a Responses/Chat request into (system, prompt).
-
-    Codex places its own system prompt in developer/instructions fields and
-    mixes history with internal tags. Those client-side prompts must not be
-    forwarded to the CLI, otherwise the model echoes them and Codex aborts
-    the turn.
-    """
-    turns: list[tuple[str, str]] = []
-
-    def collect(messages: list) -> None:
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            role = msg.get("role", "user")
-            text = content_text(msg.get("content", ""))
-            if not text or is_internal_noise(text):
-                continue
-            if role in ("user", "assistant"):
-                turns.append((role, text))
-
-    messages = body.get("messages")
-    if isinstance(messages, list):
-        collect(messages)
-
-    payload = body.get("input")
-    if isinstance(payload, str):
-        if not is_internal_noise(payload):
-            turns.append(("user", payload))
-    elif isinstance(payload, list):
-        collect(payload)
-
-    # Client-side instructions (Codex system prompt) are deliberately dropped.
-    system = None
-
-    last_user = -1
-    for idx in range(len(turns) - 1, -1, -1):
-        if turns[idx][0] == "user":
-            last_user = idx
-            break
-
-    if last_user < 0:
-        return system, "\n".join(f"{role}: {text}" for role, text in turns)
-
-    current = turns[last_user][1]
-    history = turns[:last_user]
-    if not history:
-        return system, current
-
-    lines = ["[Conversation history]"]
-    for role, text in history:
-        lines.append(f"{'User' if role == 'user' else 'Assistant'}: {text}")
-    lines.append("")
-    lines.append(current)
-    return system, "\n".join(lines)
-
-
-def map_effort(body: dict) -> Optional[str]:
-    """Map OpenAI reasoning effort fields to a CLI --effort level."""
-    reasoning = body.get("reasoning")
-    raw = reasoning.get("effort") if isinstance(reasoning, dict) else None
-    raw = raw or body.get("reasoning_effort") or body.get("model_reasoning_effort")
-    if not raw:
-        return None
-    level = str(raw).lower()
-    mapped = _EFFORT_ALIASES.get(level, level if level in EFFORTS else None)
-    return mapped
 
 
 def api_error(message: str, etype: str = "server_error", code: str = "internal_error") -> dict:
@@ -153,21 +41,26 @@ def response_base(body: dict, resp_id: str, model: str) -> dict:
 
 def chat_usage(usage: dict) -> dict:
     """Chat Completions usage format (prompt_tokens / completion_tokens)."""
+    inp = int(usage.get("input_tokens") or 0)
+    out = int(usage.get("output_tokens") or 0)
+    cached = int(usage.get("cache_read_input_tokens") or 0)
+    reasoning = int(usage.get("reasoning_tokens") or 0)
     return {
-        "prompt_tokens": usage["input_tokens"],
-        "completion_tokens": usage["output_tokens"],
-        "total_tokens": usage["input_tokens"] + usage["output_tokens"],
-        "prompt_tokens_details": {"cached_tokens": usage["cache_read_input_tokens"]},
-        "completion_tokens_details": {"reasoning_tokens": usage.get("reasoning_tokens", 0)},
+        "prompt_tokens": inp,
+        "completion_tokens": out,
+        "total_tokens": inp + out,
+        "prompt_tokens_details": {"cached_tokens": cached},
+        "completion_tokens_details": {"reasoning_tokens": reasoning},
     }
 
 
 def response_usage(usage: dict) -> dict:
     """Responses API usage format (input_tokens / output_tokens / *_details)."""
-    inp = usage["input_tokens"]
-    out = usage["output_tokens"]
-    cached = usage["cache_read_input_tokens"]
-    reasoning = usage.get("reasoning_tokens", 0)
+    inp = int(usage.get("input_tokens") or 0)
+    out = int(usage.get("output_tokens") or 0)
+    cached = int(usage.get("cache_read_input_tokens") or 0)
+    cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+    reasoning = int(usage.get("reasoning_tokens") or 0)
     total = inp + out
     return {
         "input_tokens": inp,
@@ -175,7 +68,7 @@ def response_usage(usage: dict) -> dict:
         "total_tokens": total,
         "input_tokens_details": {
             "cached_tokens": cached,
-            "cache_write_tokens": usage["cache_creation_input_tokens"],
+            "cache_write_tokens": cache_write,
         },
         "output_tokens_details": {"reasoning_tokens": reasoning},
         "x_details": [{

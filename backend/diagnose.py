@@ -1,9 +1,7 @@
-"""End-to-end self check: CLI -> credentials -> model source -> real call."""
-import os
-import shutil
+"""End-to-end self check: credentials -> model source -> real upstream call."""
+import asyncio
 
-from .cli import RateLimitError, call_codebuddy, ensure_node_in_path
-from .config import CLI_BIN
+from . import translate, upstream
 from .credentials import load_api_key, mask_key
 from .models import product_config_path, upstream_models
 
@@ -18,18 +16,23 @@ def _result(checks: list[dict]) -> dict:
     return {"overall": overall, "summary": summary, "checks": checks}
 
 
+def _probe(model: str, timeout: int = 60) -> tuple[dict, dict, float]:
+    payload = {
+        "model": model, "stream": True,
+        "messages": [{"role": "user", "content": "只回复两个字：正常"}],
+        "reasoning_effort": "low", "max_tokens": 256,
+    }
+    stream = upstream.open_stream(payload, timeout=timeout)
+    agg = translate.aggregate_chat(stream)
+    usage, credit, _ = translate.usage_from_upstream(agg.get("usage_raw"))
+    return agg, usage, credit
+
+
 async def run_diagnose(models: list[dict]) -> dict:
     checks: list[dict] = []
 
     def add(status: str, name: str, detail: str) -> None:
         checks.append({"status": status, "name": name, "detail": detail})
-
-    cli_ok = os.path.exists(CLI_BIN)
-    add("ok" if cli_ok else "error", "CLI", CLI_BIN if cli_ok else "CLI not found")
-
-    probe_env = ensure_node_in_path(dict(os.environ))
-    node = shutil.which("node", path=probe_env.get("PATH", ""))
-    add("ok" if node else "error", "Node", node or "node not in PATH")
 
     key, source = load_api_key()
     if not key:
@@ -37,35 +40,37 @@ async def run_diagnose(models: list[dict]) -> dict:
         return _result(checks)
     add("ok", "API Key", f"{mask_key(key)} · {source}")
 
-    upstream = upstream_models()
-    if upstream:
+    catalogue = upstream_models()
+    if catalogue:
         src = "product.json" if product_config_path() else "other"
-        add("ok", "模型源", f"{len(upstream)} 个模型 · {src}")
+        add("ok", "模型源", f"{len(catalogue)} 个模型 · {src}")
     else:
-        add("error", "模型源", "product.json 不可读")
+        add("warn", "模型源", "product.json 不可读（不影响手动配置的模型）")
 
     if not models:
         add("error", "当前模型", "未配置暴露模型")
         return _result(checks)
 
     current = models[0]
-    real_model = current.get("real_model") or None
-    add("ok", "当前模型", f"{current['id']} · CLI --model: {real_model or '默认'}")
+    real_model = current.get("real_model") or current.get("id")
+    add("ok", "当前模型", f"{current['id']} → {real_model}")
 
     try:
-        text, usage, meta = await call_codebuddy(
-            prompt="只回复两个字：正常", model=real_model, effort="low",
-            timeout=90, retries=0,
-        )
-        if text and meta.get("subtype", "success") == "success":
+        agg, usage, credit = await asyncio.to_thread(_probe, real_model)
+        text = (agg.get("text") or "").strip()
+        if text or agg.get("tool_calls"):
             add("ok", f"调用 {current['id']}",
-                f"{usage['output_tokens']} tokens · {meta.get('duration_ms', 0)}ms · {text.strip()[:20]}")
+                f"{usage['input_tokens']}→{usage['output_tokens']} tokens · "
+                f"{credit:g} credits · {text[:24]}")
         else:
-            add("error", f"调用 {current['id']}", f"异常结果: {meta}")
-    except Exception as exc:
-        msg = str(exc)
-        if isinstance(exc, RateLimitError) or "429" in msg or "频率限制" in msg:
-            msg = f"限流 429 · 可换其他模型 · {msg[:140]}"
+            add("error", f"调用 {current['id']}",
+                f"空响应 (finish={agg.get('finish_reason') or 'none'})")
+    except upstream.UpstreamError as exc:
+        msg = exc.message
+        if exc.status == 429:
+            msg = f"限流 429 · 可换其他模型 · {msg[:160]}"
         add("error", f"调用 {current['id']}", msg[:300])
+    except Exception as exc:
+        add("error", f"调用 {current['id']}", str(exc)[:300])
 
     return _result(checks)

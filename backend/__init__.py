@@ -1,1 +1,1 @@
-"""CodeBuddy Bridge backend package."""
+"""WorkBuddy Model Bridge backend package."""

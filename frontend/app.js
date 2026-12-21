@@ -32,7 +32,7 @@ async function loadConfig() {
     $('base_url').textContent = d.base_url;
     $('ep_chat').textContent = d.endpoints.chat;
     $('ep_resp').textContent = d.endpoints.responses;
-    $('cli').textContent = d.cli;
+    $('upstream_url').textContent = d.upstream || '—';
     renderModels(d.models);
   } catch (e) {
     $('status').textContent = '离线';
@@ -68,12 +68,20 @@ async function loadUpstream() {
 
 function renderModels(models) {
   $('modelsbody').innerHTML = models.map((m, i) => '<tr>'
-    + '<td><input value="' + esc(m.name || m.id) + '"></td>'
-    + '<td><input value="' + esc(m.id) + '"></td>'
-    + '<td><input value="' + esc(m.real_model ?? '') + '" placeholder="默认"></td>'
+    + '<td><input value="' + esc(m.name || m.id || '') + '" placeholder="显示名"></td>'
+    + '<td><input value="' + esc(m.id || '') + '" placeholder="模型 ID"></td>'
+    + '<td><input value="' + esc(m.real_model ?? '') + '" placeholder="同 ID"></td>'
     + '<td><input value="' + (m.context_window || 200000) + '" type="number"></td>'
     + '<td><button class="danger" onclick="delRow(' + i + ')">删除</button></td>'
     + '</tr>').join('');
+}
+
+function addRow() {
+  const cur = readTable();
+  cur.push({ name: '', id: '', real_model: null, context_window: 200000,
+             capabilities: ['chat', 'tools', 'reasoning'] });
+  renderModels(cur);
+  flash('已新增一行');
 }
 
 function readTable() {
@@ -141,7 +149,6 @@ function fmtCred(n) {
   if (!n) return '0';
   return n < 0.01 ? n.toFixed(4) : n.toFixed(3);
 }
-function fmtCost(n) { return '$' + (Number(n) || 0).toFixed(4); }
 function fmtClock(iso) {
   if (!iso) return '—';
   const d = new Date(iso);
@@ -177,8 +184,8 @@ function renderStats(d) {
     + tile('成功率', (d.success_rate_pct || 0).toFixed(1) + '%', '窗口 ' + recent.length + ' 条')
     + tile('Token 总量', fmtTok(totalTok), '入 ' + fmtTok(agg.input_tokens) + ' · 出 ' + fmtTok(agg.output_tokens))
     + tile('缓存命中率', (d.cache_hit_rate_pct || 0).toFixed(1) + '%', '缓存读 ' + fmtTok(agg.cache_read_input_tokens))
-    + tile('Credits', fmtCred(d.total_credits), '成本 ' + fmtCost(d.total_cost_usd))
-    + tile('平均延迟', fmtMs(d.avg_latency_ms), 'API ' + fmtMs(d.avg_api_latency_ms));
+    + tile('Credits', fmtCred(d.total_credits), '推理 ' + fmtTok(agg.reasoning_tokens))
+    + tile('平均延迟', fmtMs(d.avg_latency_ms), '首字 ' + fmtMs(d.avg_ttft_ms));
 
   const rows = d.by_model || [];
   $('modelstats').innerHTML = rows.length ? rows.map((m) =>
@@ -191,7 +198,7 @@ function renderStats(d) {
       + '<td class="num">' + fmtTok(m.cache_read) + '</td>'
       + '<td class="num">' + (m.cache_hit_rate_pct || 0).toFixed(1) + '%</td>'
       + '<td class="num">' + fmtCred(m.credits) + '</td>'
-      + '<td class="num">' + fmtCost(m.cost_usd) + '</td>'
+      + '<td class="num">' + fmtMs(m.avg_ttft_ms) + '</td>'
       + '<td class="num">' + fmtMs(m.avg_latency_ms) + '</td>'
       + '</tr>').join('')
     : '<tr><td colspan="10" class="empty">暂无数据</td></tr>';
@@ -200,81 +207,35 @@ function renderStats(d) {
 
 function detailHtml(r) {
   const u = r.usage || {};
-  const init = r.init || {};
-  const parts = [];
-  parts.push('<div class="detail-grid">'
+  const inp = Number(u.input_tokens) || 0;
+  const out = Number(u.output_tokens) || 0;
+  const cached = Number(u.cache_read_input_tokens) || 0;
+  const hit = inp ? (cached / inp * 100).toFixed(1) + '%' : '—';
+  let html = '<div class="detail-grid">'
     + kv('请求 ID', r.request_id)
     + kv('时间', fmtFull(r.ts))
     + kv('请求模型', r.model)
-    + kv('实际模型', r.real_model || 'auto')
+    + kv('上游模型', r.real_model)
     + kv('推理强度', r.effort)
     + kv('接口', (r.endpoint || '—') + (r.streaming ? ' · 流式' : ' · 非流式'))
     + kv('状态', r.status === 'ok' ? '成功' : '失败')
     + kv('结束原因', r.finish_reason)
-    + kv('对话轮次', r.num_turns || null)
-    + kv('会话', r.session_id)
-    + kv('桥接延迟', fmtMs(r.latency_ms))
-    + kv('CLI 耗时', fmtMs(r.duration_ms))
-    + kv('API 耗时', fmtMs(r.duration_api_ms))
-    + kv('上下文 token', r.context_used ? fmtInt(r.context_used) : null)
+    + kv('总延迟', fmtMs(r.latency_ms))
+    + kv('首字延迟', r.ttft_ms ? fmtMs(r.ttft_ms) : null)
+    + kv('上游请求 ID', r.upstream_id)
     + kv('Credits', fmtCred(r.credits) + (r.credit_status ? ' · ' + r.credit_status : ''))
-    + kv('Service tier', r.service_tier)
+    + kv('输入 token', fmtInt(inp))
+    + kv('输出 token', fmtInt(out))
+    + kv('总 token', fmtInt(inp + out))
+    + kv('缓存命中率', hit)
+    + kv('缓存读取', fmtTok(cached))
     + kv('缓存创建', fmtTok(u.cache_creation_input_tokens))
     + kv('推理 token', fmtTok(u.reasoning_tokens))
-    + '</div>');
+    + '</div>';
   if (r.error) {
-    parts.push('<div class="detail-block"><h4>错误</h4><pre class="errbox">' + esc(r.error) + '</pre></div>');
+    html += '<div class="detail-block"><h4>错误</h4><pre class="errbox">' + esc(r.error) + '</pre></div>';
   }
-  const cat = r.usage_by_category || {};
-  const catKeys = Object.keys(cat).filter((k) => k !== 'version' && Number.isFinite(Number(cat[k])));
-  if (catKeys.length) {
-    parts.push('<div class="detail-block"><h4>上下文构成</h4>'
-      + catKeys.map((k) => '<span class="chip">' + esc(k) + ' ' + esc(fmtTok(cat[k])) + '</span>').join('')
-      + '</div>');
-  }
-  const stages = r.stages || [];
-  if (stages.length) {
-    parts.push('<div class="detail-block"><h4>阶段用量</h4>'
-      + stages.map((s) => {
-        const su = s.usage || {};
-        return '<span class="chip">' + esc(s.model || s.source || 'stage')
-          + ' · 入 ' + esc(fmtTok(su.input_tokens))
-          + ' · 出 ' + esc(fmtTok(su.output_tokens))
-          + ' · 缓存 ' + esc(fmtTok(su.cache_read_input_tokens))
-          + ' · ' + esc(fmtCred(s.credits)) + ' cr</span>';
-      }).join('') + '</div>');
-  }
-  if (Object.keys(init).length) {
-    parts.push('<div class="detail-block"><h4>CLI 会话</h4>'
-      + '<span class="chip">工具 ' + esc(init.tools_count || 0) + '</span>'
-      + '<span class="chip">斜杠命令 ' + esc(init.slash_commands_count || 0) + '</span>'
-      + '<span class="chip">权限 ' + esc(init.permission_mode || '—') + '</span>'
-      + '<span class="chip">输出样式 ' + esc(init.output_style || '—') + '</span>'
-      + '<span class="chip">凭证源 ' + esc(init.api_key_source || '—') + '</span>'
-      + ((init.mcp_servers || []).length ? '<span class="chip">MCP ' + esc(init.mcp_servers.length) + '</span>' : '')
-      + (init.cwd ? '<span class="chip">cwd ' + esc(init.cwd) + '</span>' : '')
-      + '</div>');
-  }
-  const denials = r.permission_denials || [];
-  if (denials.length) {
-    parts.push('<div class="detail-block"><h4>权限拒绝</h4><pre class="errbox">'
-      + esc(JSON.stringify(denials, null, 2)) + '</pre></div>');
-  }
-  const mu = r.model_usage || {};
-  const muKeys = Object.keys(mu);
-  if (muKeys.length) {
-    parts.push('<div class="detail-block"><h4>模型报告</h4>'
-      + muKeys.map((k) => {
-        const m = mu[k] || {};
-        return '<span class="chip">' + esc(k)
-          + ' · 入 ' + esc(fmtTok(m.inputTokens))
-          + ' · 出 ' + esc(fmtTok(m.outputTokens))
-          + ' · 缓存读 ' + esc(fmtTok(m.cacheReadInputTokens))
-          + ' · 缓存写 ' + esc(fmtTok(m.cacheCreationInputTokens))
-          + ' · 窗口 ' + esc(fmtTok(m.contextWindow)) + '</span>';
-      }).join('') + '</div>');
-  }
-  return parts.join('');
+  return html;
 }
 
 function renderLogs() {
@@ -285,7 +246,7 @@ function renderLogs() {
   const filtered = list.filter((r) => {
     if (status !== 'all' && r.status !== status) return false;
     if (!q) return true;
-    return [r.request_id, r.model, r.real_model, r.endpoint, r.session_id]
+    return [r.request_id, r.model, r.real_model, r.endpoint, r.upstream_id]
       .some((v) => String(v || '').toLowerCase().includes(q));
   });
   const LIMIT = 100;
@@ -302,15 +263,16 @@ function renderLogs() {
       + '<td>' + esc(ep || '—') + (r.streaming ? ' <span class="tag">stream</span>' : '') + '</td>'
       + '<td><span class="pill ' + (ok ? 'ok' : 'err') + '">' + (ok ? '成功' : '失败') + '</span></td>'
       + '<td class="num">' + esc(fmtMs(r.latency_ms)) + '</td>'
+      + '<td class="num">' + esc(r.ttft_ms ? fmtMs(r.ttft_ms) : '—') + '</td>'
       + '<td class="num">' + esc(fmtTok(u.input_tokens)) + '</td>'
       + '<td class="num">' + esc(fmtTok(u.output_tokens)) + '</td>'
       + '<td class="num">' + esc(fmtTok(u.cache_read_input_tokens)) + '</td>'
       + '<td class="num">' + esc(fmtCred(r.credits)) + '</td>'
       + '<td class="arrow">' + (open ? '▾' : '▸') + '</td>'
       + '</tr>';
-    if (open) html += '<tr class="log-detail"><td colspan="10">' + detailHtml(r) + '</td></tr>';
+    if (open) html += '<tr class="log-detail"><td colspan="11">' + detailHtml(r) + '</td></tr>';
     return html;
-  }).join('') : '<tr><td colspan="10" class="empty">无匹配记录</td></tr>';
+  }).join('') : '<tr><td colspan="11" class="empty">无匹配记录</td></tr>';
   $('lognote').textContent = '共 ' + filtered.length + ' 条'
     + (filtered.length > LIMIT ? '，显示最近 ' + LIMIT + ' 条' : '')
     + ' · 点击记录查看详情';
@@ -383,7 +345,7 @@ async function deleteKey() {
 
 async function runDiag() {
   $('diagmsg').textContent = '测试中…';
-  $('diagbox').innerHTML = '<p class="tip">调用模型，约 10–30 秒…</p>';
+  $('diagbox').innerHTML = '<p class="tip">调用上游模型，约 5–20 秒…</p>';
   try {
     const d = await (await apiFetch('/api/diagnose', { method: 'POST' })).json();
     const color = (s) => s === 'ok' ? 'var(--acc)' : (s === 'warn' ? 'var(--warn)' : 'var(--err)');
@@ -400,39 +362,8 @@ async function runDiag() {
   }
 }
 
-let PRIVACY_ON = true;
-
-function renderPrivacy() {
-  const b = $('privbtn');
-  b.textContent = PRIVACY_ON ? '已开启 · 点击关闭' : '已关闭 · 点击开启';
-  b.className = PRIVACY_ON ? 'primary' : '';
-  $('privmsg').textContent = PRIVACY_ON ? '仅上传用量' : '允许遥测';
-}
-
-async function loadPrivacy() {
-  try {
-    const d = await (await apiFetch('/api/privacy')).json();
-    PRIVACY_ON = !!d.enabled;
-    renderPrivacy();
-  } catch (e) {}
-}
-
-async function togglePrivacy() {
-  try {
-    const r = await apiFetch('/api/privacy', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: !PRIVACY_ON }),
-    });
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error?.message || '保存失败');
-    PRIVACY_ON = !!d.enabled;
-    renderPrivacy();
-  } catch (e) { $('privmsg').textContent = '保存失败'; }
-}
-
 loadConfig();
 loadUpstream();
-loadPrivacy();
 loadStats();
 loadKeyStatus();
 setInterval(loadStats, 5000);

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Python discovery for POSIX launchers. Works even when PATH has no Python.
-# Order: CODEBUDDY_PYTHON -> project runtime -> WorkBuddy bundled Python ->
+# Order: WORKBUDDY_PYTHON -> project runtime -> WorkBuddy bundled Python ->
 # absolute system locations -> PATH. Sets $PY on success.
 
 py_ok() {
@@ -10,8 +10,8 @@ py_ok() {
 
 find_python() {
   _root="$1"
-  if [ -n "${CODEBUDDY_PYTHON:-}" ] && py_ok "$CODEBUDDY_PYTHON"; then
-    PY="$CODEBUDDY_PYTHON"
+  if [ -n "${WORKBUDDY_PYTHON:-}" ] && py_ok "$WORKBUDDY_PYTHON"; then
+    PY="$WORKBUDDY_PYTHON"
     return 0
   fi
 

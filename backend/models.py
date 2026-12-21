@@ -1,14 +1,14 @@
 """Model catalogue: exposed models (models.json) and upstream discovery.
 
-The authoritative upstream list comes from WorkBuddy's product.json. The CLI
---help output is only a lite subset and is deliberately not used.
+The authoritative upstream list comes from WorkBuddy's product.json installed
+with the desktop app; no model-list API or CLI help output is used.
 """
 import json
 import os
 from pathlib import Path
 from typing import Optional
 
-from .config import CLI_BIN, DEFAULT_MODELS, MODELS_FILE, cli_candidates
+from .config import DEFAULT_MODELS, MODELS_FILE, product_json_candidates
 from .util import log
 
 
@@ -31,18 +31,10 @@ def save_models(models: list[dict], path: Optional[Path] = None) -> None:
 
 
 def product_config_path() -> Optional[Path]:
-    env = os.environ.get("CODEBUDDY_PRODUCT_JSON")
+    env = os.environ.get("WORKBUDDY_PRODUCT_JSON")
     if env and Path(env).exists():
         return Path(env)
-    cli = Path(CLI_BIN)
-    candidates: list[Path] = []
-    if cli.exists():
-        candidates.append(cli.parent.parent / "product.json")
-    # Derive product.json from every known CLI location (covers all OS layouts).
-    for candidate in cli_candidates():
-        p = Path(candidate)
-        candidates.append(p.parent.parent / "product.json")
-    for candidate in candidates:
+    for candidate in product_json_candidates():
         if candidate.exists():
             return candidate
     return None

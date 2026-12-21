@@ -1,15 +1,17 @@
 """Fresh-device lifecycle test: copy -> start -> configure -> use -> stop.
 
-Covers the whole lifecycle on the current OS:
+Covers the whole lifecycle on the current OS against the real upstream model
+API (WorkBuddy as compute source only):
   phase 0  fresh copy (no state) and interpreter selection
   phase A  start without credentials: GUI/config/models/upstream/diagnose/404
   phase B  key paste via API (simulates GUI) -> diagnose -> real model calls
-           (stream / non-stream / chat) -> stats
+           (Responses stream incl. tool call / non-stream / Chat stream+non-stream)
+           -> stats
   phase C  port drift: preferred port occupied -> auto increment + registry
 
 Usage:
   python tests/lifecycle_test.py
-  CODEBUDDY_API_KEY=... python tests/lifecycle_test.py   # enables phase B
+  WORKBUDDY_API_KEY=... python tests/lifecycle_test.py   # or state/api-key.txt
 
 Exit code 0 if all executed checks pass, 1 otherwise.
 """
@@ -26,7 +28,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-IGNORE = shutil.ignore_patterns("state", "__pycache__", "*.pyc", ".DS_Store", ".git")
+IGNORE = shutil.ignore_patterns("state", "__pycache__", "*.pyc", ".DS_Store", ".git",
+                                "generated-images")
 
 
 class Report:
@@ -90,11 +93,11 @@ def pick_python(fresh: Path) -> str:
 
 def server_env(with_key_override):
     env = {k: v for k, v in os.environ.items()
-           if k not in ("CODEBUDDY_API_KEY", "CODEBUDDY_BRIDGE_PORT",
-                        "CODEBUDDY_BRIDGE_REGISTRY", "CODEBUDDY_BRIDGE_STATE",
-                        "CODEBUDDY_BRIDGE_TIMEOUT", "CODEBUDDY_BRIDGE_RETRIES")}
+           if k not in ("WORKBUDDY_API_KEY", "WORKBUDDY_BRIDGE_PORT",
+                        "WORKBUDDY_BRIDGE_REGISTRY", "WORKBUDDY_BRIDGE_STATE",
+                        "WORKBUDDY_BRIDGE_TIMEOUT", "WORKBUDDY_BRIDGE_RETRIES")}
     if with_key_override is not None:
-        env["CODEBUDDY_API_KEY"] = with_key_override
+        env["WORKBUDDY_API_KEY"] = with_key_override
     return env
 
 
@@ -159,7 +162,7 @@ def read_registry(fresh: Path):
 def check_sse(raw: bytes):
     """Validate four-line SSE blocks; return (events, ok_layout, ok_seq)."""
     text = raw.decode(errors="replace")
-    blocks = [b for b in text.split("\n\n") if b.strip()]
+    blocks = [b for b in text.split("\n\n") if b.strip() and not b.startswith(":")]
     events, ok_layout, seqs = [], True, []
     for block in blocks:
         lines = block.split("\n")
@@ -182,11 +185,21 @@ def check_sse(raw: bytes):
     return events, ok_layout, ok_seq
 
 
+def load_real_key() -> str:
+    env_key = os.environ.get("WORKBUDDY_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    try:
+        return (ROOT / "state" / "api-key.txt").read_text().strip()
+    except OSError:
+        return ""
+
+
 def main() -> int:
     report = Report()
-    real_key = os.environ.get("CODEBUDDY_API_KEY", "").strip()
-    tmp_root = Path(tempfile.mkdtemp(prefix="cb-bridge-lifecycle-"))
-    fresh = tmp_root / "codebuddy-bridge"
+    real_key = load_real_key()
+    tmp_root = Path(tempfile.mkdtemp(prefix="wb-bridge-lifecycle-"))
+    fresh = tmp_root / "workbuddy-model-bridge"
     port = free_port()
     server = None
 
@@ -209,14 +222,18 @@ def main() -> int:
         if not report.check("server healthy", health is not None,
                             "" if health else server.tail_log()[-400:]):
             raise SystemExit(1)
+        report.check("health mode upstream", health.get("mode") == "upstream",
+                     str(health.get("mode")))
         report.check("health models non-empty", bool(health.get("models")), str(health.get("models")))
-        report.check("health cli_exists", bool(health.get("cli_exists")))
+        report.check("health key not configured", health.get("key_configured") is False)
 
         status, raw, _ = http(opener, "GET", base + "/")
         html = raw.decode(errors="replace")
         report.check("GET / 200", status == 200)
         report.check("html has no unreplaced build token", "__GUI_BUILD__" not in html)
         report.check("html references app.js", "app.js" in html)
+        report.check("html exposes ttft and add-row controls",
+                     "首字" in html and "addRow()" in html)
 
         for asset, ctype_part in (("style.css", "text/css"), ("app.js", "javascript")):
             st, _, ct = http(opener, "GET", f"{base}/{asset}")
@@ -226,6 +243,8 @@ def main() -> int:
         cfg = parse_json(raw) or {}
         report.check("GET /api/config", st == 200 and cfg.get("base_url") == f"{base}/v1",
                      cfg.get("base_url", ""))
+        report.check("config exposes upstream url", bool(cfg.get("upstream")),
+                     str(cfg.get("upstream")))
 
         st, raw, _ = http(opener, "GET", base + "/api/upstream-models")
         up = parse_json(raw) or {}
@@ -241,6 +260,16 @@ def main() -> int:
         st, raw, _ = http(opener, "GET", base + "/api/key-status")
         ks = parse_json(raw) or {}
         report.check("fresh key-status not configured", st == 200 and ks.get("configured") is False)
+
+        # A streaming request without a key fails as a proper 401 JSON error.
+        st, raw, ct = http(opener, "POST", base + "/v1/responses", {
+            "model": (cfg.get("models") or [{"id": "auto"}])[0]["id"],
+            "stream": True, "input": "hi"}, timeout=60)
+        err = parse_json(raw) or {}
+        report.check("stream request without key -> 401 JSON",
+                     st == 401 and "json" in ct
+                     and err.get("error", {}).get("type") == "authentication_error",
+                     f"status={st} err={str(err)[:120]}")
 
         st, raw, _ = http(opener, "POST", base + "/api/diagnose")
         diag = parse_json(raw) or {}
@@ -261,17 +290,7 @@ def main() -> int:
         report.check("key-status after delete", parse_json(raw).get("configured") is False)
 
         st, raw, _ = http(opener, "GET", base + "/api/privacy")
-        pv = parse_json(raw) or {}
-        report.check("GET /api/privacy default enabled",
-                     st == 200 and pv.get("enabled") is True
-                     and "DISABLE_TELEMETRY" in (pv.get("vars") or []),
-                     str(pv.get("enabled")))
-        st, raw, _ = http(opener, "POST", base + "/api/privacy", {"enabled": False})
-        report.check("POST /api/privacy toggle off",
-                     st == 200 and (parse_json(raw) or {}).get("enabled") is False)
-        st, raw, _ = http(opener, "POST", base + "/api/privacy", {"enabled": True})
-        report.check("POST /api/privacy toggle on",
-                     st == 200 and (parse_json(raw) or {}).get("enabled") is True)
+        report.check("privacy endpoint removed", st == 404)
         st, raw, _ = http(opener, "GET", base + "/v1/nope")
         nf = parse_json(raw) or {}
         report.check("404 error shape", st == 404 and nf.get("error", {}).get("code") == "unknown_endpoint")
@@ -281,7 +300,7 @@ def main() -> int:
 
         print("== phase B: GUI key paste -> diagnose -> real calls ==")
         if not real_key:
-            report.skip("phase B", "CODEBUDDY_API_KEY not provided in env")
+            report.skip("phase B", "no API key in env or state/api-key.txt")
         else:
             server = ServerProc(fresh, py, port, server_env(None))
             health = wait_health(opener, port)
@@ -299,10 +318,14 @@ def main() -> int:
             report.check("diagnose overall ok", st == 200 and diag.get("overall") == "ok",
                          str(diag.get("summary")) + " " + "; ".join(
                              f"{c['name']}={c['status']}" for c in diag.get("checks", [])))
+            report.check("diagnose has no CLI checks",
+                         not any("CLI" in c.get("name", "") or "Node" in c.get("name", "")
+                                 for c in diag.get("checks", [])),
+                         str([c.get("name") for c in diag.get("checks", [])]))
 
-            # Streaming Responses
-            body = {"model": (cfg.get("models") or [{"id": "auto"}])[0]["id"],
-                    "stream": True, "store": False,
+            model_id = (cfg.get("models") or [{"id": "auto"}])[0]["id"]
+            # Streaming Responses (plain text)
+            body = {"model": model_id, "stream": True, "store": False,
                     "include": ["reasoning.encrypted_content"],
                     "reasoning": {"effort": "low"},
                     "input": [{"role": "developer", "content": [{"type": "input_text", "text": "You are Codex."}]},
@@ -323,26 +346,75 @@ def main() -> int:
             report.check("completed has usage fields",
                          "input_tokens" in completed.get("usage", {})
                          and "x_details" in completed.get("usage", {}))
+            meta = completed.get("workbuddy_bridge", {})
+            report.check("completed bridge meta",
+                         bool(meta.get("upstream_id")) and float(meta.get("credits") or 0) > 0,
+                         f"credits={meta.get('credits')} upstream={meta.get('upstream_id')}")
             text = "".join(e.get("delta", "") for e in events if e.get("type") == "response.output_text.delta")
             report.check("stream produced reply text", bool(text.strip()), text.strip()[:60])
 
+            # Streaming Responses with a tool call (Codex agent capability)
+            tool_body = {
+                "model": model_id, "stream": True, "store": False,
+                "reasoning": {"effort": "low"},
+                "input": [{"role": "user", "content": [{
+                    "type": "input_text",
+                    "text": "What time is it in Shanghai? You must call the get_time tool."}]}],
+                "tools": [{"type": "function", "name": "get_time",
+                           "description": "Get current time for a city",
+                           "parameters": {"type": "object",
+                                          "properties": {"city": {"type": "string"}},
+                                          "required": ["city"]}}],
+                "tool_choice": "auto", "parallel_tool_calls": True,
+            }
+            st, raw, ct = http(opener, "POST", base + "/v1/responses", tool_body, timeout=120)
+            events, ok_layout, _ = check_sse(raw)
+            types = [e.get("type") for e in events]
+            completed = events[-1].get("response", {}) if events else {}
+            fc_items = [o for o in completed.get("output", []) if o.get("type") == "function_call"]
+            report.check("stream tool call returns function_call",
+                         st == 200 and ok_layout and len(fc_items) == 1
+                         and fc_items[0].get("name") == "get_time"
+                         and "Shanghai" in fc_items[0].get("arguments", ""),
+                         str([(o.get("type"), o.get("name")) for o in completed.get("output", [])]))
+            report.check("function_call events present",
+                         "response.function_call_arguments.delta" in types
+                         and "response.function_call_arguments.done" in types,
+                         str([t for t in types if "function_call" in t]))
+
             # Non-streaming Responses
             st, raw, ct = http(opener, "POST", base + "/v1/responses",
-                               {"model": body["model"], "input": "say hi"}, timeout=120)
+                               {"model": model_id, "input": "say hi"}, timeout=120)
             ns = parse_json(raw) or {}
             report.check("POST /v1/responses non-stream",
                          st == 200 and ns.get("status") == "completed"
-                         and ns.get("output", [{}])[0].get("type") == "message",
+                         and ns.get("output", [{}])[0].get("type") == "message"
+                         and bool(ns.get("usage", {}).get("input_tokens")),
                          str(ns.get("status")))
 
-            # Chat completions
+            # Chat completions non-stream
             st, raw, ct = http(opener, "POST", base + "/v1/chat/completions",
-                               {"model": body["model"],
+                               {"model": model_id,
                                 "messages": [{"role": "user", "content": "hi"}]}, timeout=120)
             cc = parse_json(raw) or {}
             report.check("POST /v1/chat/completions",
-                         st == 200 and "prompt_tokens" in cc.get("usage", {}),
+                         st == 200 and "prompt_tokens" in cc.get("usage", {})
+                         and bool(cc.get("choices", [{}])[0].get("message", {}).get("content")),
                          str(list(cc.get("usage", {}).keys())))
+
+            # Chat completions stream
+            st, raw, ct = http(opener, "POST", base + "/v1/chat/completions",
+                               {"model": model_id, "stream": True,
+                                "messages": [{"role": "user", "content": "hi"}]}, timeout=120)
+            chat_raw = raw.decode(errors="replace")
+            data_lines = [l[6:] for l in chat_raw.splitlines()
+                          if l.startswith("data: ") and l[6:] != "[DONE]"]
+            last_chunk = json.loads(data_lines[-1]) if data_lines else {}
+            report.check("POST /v1/chat/completions stream",
+                         st == 200 and "text/event-stream" in ct
+                         and chat_raw.rstrip().endswith("data: [DONE]")
+                         and bool(data_lines) and bool(last_chunk.get("usage")),
+                         f"chunks={len(data_lines)}")
 
             # models round-trip
             st, raw, _ = http(opener, "POST", base + "/api/models", {"models": cfg.get("models", [])})
@@ -354,24 +426,25 @@ def main() -> int:
                          f"total={stats.get('total_requests')} hit={stats.get('cache_hit_rate_pct')}%")
             recent = stats.get("recent") or []
             last = recent[-1] if recent else {}
-            report.check("stats telemetry channels captured",
+            report.check("stats upstream fields captured",
                          last.get("endpoint") in ("/v1/responses", "/v1/chat/completions")
-                         and last.get("credits", 0) > 0
-                         and last.get("finish_reason") == "stop"
-                         and bool(last.get("usage_by_category"))
-                         and bool(last.get("model_usage"))
-                         and bool(last.get("init", {}).get("tools_count"))
-                         and len(last.get("stages") or []) >= 1
-                         and last.get("context_used", 0) > 0,
-                         f"endpoint={last.get('endpoint')} credits={last.get('credits')} "
-                         f"finish={last.get('finish_reason')} context={last.get('context_used')}")
+                         and last.get("usage", {}).get("input_tokens", 0) > 0
+                         and last.get("finish_reason") in ("stop", "tool_calls")
+                         and bool(last.get("upstream_id"))
+                         and last.get("ttft_ms", 0) > 0,
+                         f"endpoint={last.get('endpoint')} finish={last.get('finish_reason')} "
+                         f"upstream={last.get('upstream_id')} ttft={last.get('ttft_ms')}")
             report.check("stats by_model breakdown",
-                         bool(stats.get("by_model"))
-                         and "credits" in stats["by_model"][0])
+                         bool(stats.get("by_model")) and stats["by_model"][0]["requests"] > 0
+                         and "credits" in stats["by_model"][0]
+                         and "avg_ttft_ms" in stats["by_model"][0])
+            report.check("stats exposes avg_ttft_ms", stats.get("avg_ttft_ms", 0) > 0,
+                         f"avg_ttft={stats.get('avg_ttft_ms')}")
             stream_rows = [r for r in recent if r.get("streaming")]
-            report.check("stats records streaming flag", bool(stream_rows)
-                         and any(r.get("service_tier") for r in stream_rows),
+            report.check("stats records streaming flag", bool(stream_rows),
                          f"stream rows={len(stream_rows)}")
+            report.check("stats credits accumulated", stats.get("total_credits", 0) > 0,
+                         f"credits={stats.get('total_credits')}")
             server.stop()
             server = None
         print()

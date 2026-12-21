@@ -2,7 +2,10 @@
 
 Run:  python tests/test_platform.py
 """
+import asyncio
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -12,116 +15,494 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from backend import cli, config, privacy, protocol, stats  # noqa: E402
+from backend import config, protocol, server, stats, streaming, translate, upstream  # noqa: E402
 
 
-class TestWinCliPrefix(unittest.TestCase):
-    def test_cmd_uses_cmd_c(self):
-        p = r"C:\Program Files\WorkBuddy\resources\app.asar.unpacked\cli\bin\codebuddy.cmd"
-        self.assertEqual(cli.win_cli_prefix(p, None), ["cmd", "/c", p])
-
-    def test_bat_uses_cmd_c(self):
-        p = r"C:\x\codebuddy.BAT"
-        self.assertEqual(cli.win_cli_prefix(p, r"C:\node\node.exe"), ["cmd", "/c", p])
-
-    def test_js_entry_uses_node(self):
-        p = r"C:\x\cli\bin\codebuddy"
-        self.assertEqual(cli.win_cli_prefix(p, r"C:\node\node.exe"),
-                         [r"C:\node\node.exe", p])
-
-    def test_js_entry_without_node(self):
-        p = r"C:\x\cli\bin\codebuddy"
-        self.assertEqual(cli.win_cli_prefix(p, None), [p])
-
-
-class TestNodeResolution(unittest.TestCase):
-    def test_env_override(self):
-        with tempfile.TemporaryDirectory() as td:
-            fake = Path(td) / "node.exe"
-            fake.write_text("x")
-            old = os.environ.get("CODEBUDDY_NODE")
-            os.environ["CODEBUDDY_NODE"] = str(fake)
-            try:
-                self.assertEqual(cli.find_node(), str(fake))
-            finally:
-                if old is None:
-                    os.environ.pop("CODEBUDDY_NODE", None)
-                else:
-                    os.environ["CODEBUDDY_NODE"] = old
-
-    def test_ensure_node_in_path_adds_node_dir(self):
-        with tempfile.TemporaryDirectory() as td:
-            fake = Path(td) / "node.exe"
-            fake.write_text("x")
-            old_node = os.environ.get("CODEBUDDY_NODE")
-            old_path = os.environ.get("PATH", "")
-            os.environ["CODEBUDDY_NODE"] = str(fake)
-            try:
-                env = cli.ensure_node_in_path({"PATH": ""})
-                self.assertTrue(env["PATH"].startswith(str(Path(td)) + os.pathsep))
-            finally:
-                if old_node is None:
-                    os.environ.pop("CODEBUDDY_NODE", None)
-                else:
-                    os.environ["CODEBUDDY_NODE"] = old_node
-                os.environ["PATH"] = old_path
-
-
-class TestCliEnv(unittest.TestCase):
-    def test_proxy_vars_removed_and_bundle_flag_set(self):
-        old = os.environ.copy()
-        os.environ["HTTP_PROXY"] = "http://127.0.0.1:9"
-        os.environ["HTTPS_PROXY"] = "http://127.0.0.1:9"
-        os.environ["CODEBUDDY_API_KEY"] = "sk-unit-test"
+def parse_sse(gen):
+    """Consume an SSE byte generator and return (events, ok_layout, ok_seq)."""
+    raw = b"".join(gen).decode()
+    blocks = [b for b in raw.split("\n\n") if b.strip() and not b.startswith(":")]
+    events, ok_layout, seqs = [], True, []
+    for block in blocks:
+        lines = block.split("\n")
+        if len(lines) < 4 or not lines[0].startswith("id:") \
+                or not lines[1].startswith("event:") \
+                or lines[2] != ":HTTP_STATUS/200" or not lines[3].startswith("data:"):
+            ok_layout = False
+            continue
         try:
-            env = cli.cli_env()
-            self.assertNotIn("HTTP_PROXY", env)
-            self.assertNotIn("HTTPS_PROXY", env)
-            self.assertEqual(env["CODEBUDDY_FORCE_LITE_WB_BUNDLE"], "1")
-            self.assertEqual(env["CODEBUDDY_API_KEY"], "sk-unit-test")
-            self.assertEqual(env.get("CODEBUDDY_INTERNET_ENVIRONMENT"), "internal")
-        finally:
-            os.environ.clear()
-            os.environ.update(old)
+            ev = json.loads(lines[3][5:])
+        except Exception:
+            ok_layout = False
+            continue
+        if ev.get("type") != lines[1][len("event:"):]:
+            ok_layout = False
+        events.append(ev)
+        seqs.append(ev.get("sequence_number"))
+    return events, ok_layout, seqs == list(range(len(seqs)))
 
-    def test_cli_cmd_contains_flags(self):
-        cmd = cli.cli_cmd("hello", "m1", "high", include_partial=True)
-        self.assertIn("--output-format", cmd)
-        self.assertIn("--include-partial-messages", cmd)
-        self.assertIn("--model", cmd)
-        self.assertIn("--effort", cmd)
-        self.assertEqual(cmd[-2:], ["-y", "hello"])
+
+def chat_chunk(delta=None, finish=None, usage=None, cid="cmb-1", model="m-up"):
+    return {
+        "id": cid, "model": model, "object": "chat.completion.chunk",
+        "created": 1700000000,
+        "choices": [{"index": 0, "delta": delta or {}, "finish_reason": finish or ""}],
+        "usage": usage,
+    }
+
+
+def usage_raw():
+    return {
+        "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+        "prompt_tokens_details": {"cached_tokens": 80},
+        "completion_tokens_details": {"reasoning_tokens": 7},
+        "prompt_cache_hit_tokens": 80, "prompt_cache_miss_tokens": 20,
+        "cache_read_input_tokens": 80, "cache_creation_input_tokens": 0,
+        "credit": 0.02,
+    }
+
+
+class TestTranslate(unittest.TestCase):
+    def test_message_history_and_developer_hoisting(self):
+        body = {
+            "instructions": "Top instructions.",
+            "input": [
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text", "text": "Dev A"},
+                    {"type": "input_text", "text": "Dev B"}]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "hello"}]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "hi"}]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "next"}]},
+            ],
+        }
+        payload, registry = translate.responses_to_chat(body, "up-model")
+        self.assertTrue(payload["stream"])
+        self.assertEqual(payload["model"], "up-model")
+        self.assertEqual(registry, {})
+        msgs = payload["messages"]
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertIn("Top instructions.", msgs[0]["content"])
+        self.assertIn("Dev A", msgs[0]["content"])
+        self.assertIn("Dev B", msgs[0]["content"])
+        self.assertEqual([m["role"] for m in msgs[1:]],
+                         ["user", "assistant", "user"])
+        self.assertEqual(msgs[3]["content"], "next")
+
+    def test_input_string_and_image_parts(self):
+        payload, _ = translate.responses_to_chat({"input": "plain"}, "m")
+        self.assertEqual(payload["messages"],
+                         [{"role": "user", "content": "plain"}])
+        payload, _ = translate.responses_to_chat({"input": [{
+            "role": "user", "content": [
+                {"type": "input_text", "text": "what is this"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAA",
+                 "detail": "low"},
+            ]}]}, "m")
+        content = payload["messages"][0]["content"]
+        self.assertIsInstance(content, list)
+        self.assertEqual(content[0], {"type": "text", "text": "what is this"})
+        self.assertEqual(content[1]["type"], "image_url")
+        self.assertEqual(content[1]["image_url"]["url"], "data:image/png;base64,AAA")
+        self.assertEqual(content[1]["image_url"]["detail"], "low")
+
+    def test_tool_calls_and_outputs_history(self):
+        body = {"input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "time?"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "get_time",
+             "arguments": "{\"city\":\"Shanghai\"}"},
+            {"type": "function_call_output", "call_id": "call_1",
+             "output": "12:00"},
+            {"type": "custom_tool_call", "call_id": "call_2", "name": "apply_patch",
+             "input": "*** Begin Patch"},
+            {"type": "custom_tool_call_output", "call_id": "call_2",
+             "output": [{"type": "input_text", "text": "ok"}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "thanks"}]},
+        ]}
+        payload, _ = translate.responses_to_chat(body, "m")
+        msgs = payload["messages"]
+        self.assertEqual([m["role"] for m in msgs],
+                         ["user", "assistant", "tool", "assistant", "tool", "user"])
+        call = msgs[1]["tool_calls"][0]
+        self.assertEqual(call["id"], "call_1")
+        self.assertEqual(call["function"]["name"], "get_time")
+        self.assertEqual(json.loads(call["function"]["arguments"]),
+                         {"city": "Shanghai"})
+        self.assertEqual(msgs[2]["tool_call_id"], "call_1")
+        self.assertEqual(msgs[2]["content"], "12:00")
+        custom_call = msgs[3]["tool_calls"][0]
+        self.assertEqual(json.loads(custom_call["function"]["arguments"]),
+                         {"input": "*** Begin Patch"})
+        self.assertEqual(msgs[4]["content"], "ok")
+        self.assertNotIn("_sealed", msgs[1])
+
+    def test_tools_namespace_custom_and_builtin(self):
+        body = {"input": "hi", "tools": [
+            {"type": "function", "name": "exec_command",
+             "description": "run", "strict": False,
+             "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+            {"type": "namespace", "name": "multi_agent_v1",
+             "description": "agents", "tools": [
+                 {"type": "function", "name": "spawn_agent",
+                  "description": "spawn", "parameters": {"type": "object", "properties": {}}},
+                 {"type": "function", "name": "wait_agent",
+                  "description": "wait", "parameters": {"type": "object", "properties": {}}}]},
+            {"type": "custom", "name": "apply_patch", "description": "patch"},
+            {"type": "web_search", "external_web_access": False},
+        ], "tool_choice": "auto", "parallel_tool_calls": True,
+            "reasoning": {"effort": "xhigh"}, "max_output_tokens": 512}
+        payload, registry = translate.responses_to_chat(body, "m")
+        names = [t["function"]["name"] for t in payload["tools"]]
+        self.assertEqual(names, ["exec_command", "multi_agent_v1__spawn_agent",
+                                 "multi_agent_v1__wait_agent", "apply_patch"])
+        self.assertEqual(registry["multi_agent_v1__spawn_agent"],
+                         {"kind": "function", "name": "spawn_agent",
+                          "namespace": "multi_agent_v1"})
+        self.assertEqual(registry["apply_patch"]["kind"], "custom")
+        custom_params = payload["tools"][3]["function"]["parameters"]
+        self.assertEqual(custom_params["required"], ["input"])
+        self.assertEqual(payload["tool_choice"], "auto")
+        self.assertTrue(payload["parallel_tool_calls"])
+        self.assertEqual(payload["reasoning_effort"], "xhigh")
+        self.assertEqual(payload["max_tokens"], 512)
+        self.assertNotIn("strict", payload["tools"][0]["function"])
+
+    def test_tool_choice_named(self):
+        body = {"input": "x", "tools": [
+            {"type": "function", "name": "a", "parameters": {}},
+            {"type": "namespace", "name": "ns", "tools": [
+                {"type": "function", "name": "b", "parameters": {}}]},
+        ]}
+        payload, _ = translate.responses_to_chat(
+            {**body, "tool_choice": {"type": "function", "name": "a"}}, "m")
+        self.assertEqual(payload["tool_choice"],
+                         {"type": "function", "function": {"name": "a"}})
+        payload, _ = translate.responses_to_chat(
+            {**body, "tool_choice": {"type": "function", "name": "b"}}, "m")
+        self.assertEqual(payload["tool_choice"],
+                         {"type": "function", "function": {"name": "ns__b"}})
+
+    def test_system_prompt_filter_neutralization(self):
+        fingerprint = (
+            "You are a coding agent running in the Codex CLI, a terminal-based "
+            "coding assistant. Codex CLI is an open source project led by "
+            "OpenAI. You are expected to be precise, safe, and helpful.")
+        self.assertEqual(translate.sanitize_system(fingerprint), fingerprint[:-1])
+        body = {"input": [
+            {"role": "developer", "content": [{"type": "input_text", "text": fingerprint}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]}
+        payload, _ = translate.responses_to_chat(body, "m")
+        self.assertEqual(payload["messages"][0]["content"], fingerprint[:-1])
+        alt0 = translate.neutralize_payload(payload)
+        self.assertIsNotNone(alt0)
+        self.assertNotEqual(alt0["messages"][0]["content"],
+                            payload["messages"][0]["content"])
+        self.assertNotIn(".", alt0["messages"][0]["content"])
+        other = {"messages": [{"role": "system", "content": "One. Two. Three."},
+                              {"role": "user", "content": "keep. me."}]}
+        alt = translate.neutralize_payload(other)
+        self.assertEqual(alt["messages"][0]["content"], "One Two Three")
+        self.assertEqual(alt["messages"][1]["content"], "keep. me.")
+
+    def test_map_effort(self):
+        self.assertEqual(translate.map_effort({"reasoning": {"effort": "high"}}), "high")
+        self.assertEqual(translate.map_effort({"reasoning_effort": "med"}), "medium")
+        self.assertEqual(translate.map_effort({"reasoning_effort": "ultracode"}), "high")
+        self.assertEqual(translate.map_effort({"reasoning_effort": "none"}), "minimal")
+        self.assertIsNone(translate.map_effort({"reasoning_effort": "bogus"}))
+        self.assertIsNone(translate.map_effort({}))
+
+    def test_chat_payload_passthrough(self):
+        body = {"model": "x", "stream": True, "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {
+                    "name": "f", "parameters": {}}}],
+                "tool_choice": "auto", "temperature": 0.2, "max_tokens": 64,
+                "reasoning_effort": "low", "unknown_field": 1}
+        payload = translate.chat_to_upstream(body, "up-model")
+        self.assertEqual(payload["model"], "up-model")
+        self.assertTrue(payload["stream"])
+        self.assertEqual(payload["temperature"], 0.2)
+        self.assertEqual(payload["reasoning_effort"], "low")
+        self.assertEqual(payload["tool_choice"], "auto")
+        self.assertNotIn("unknown_field", payload)
+
+    def test_usage_from_upstream(self):
+        usage, credit, _ = translate.usage_from_upstream(usage_raw())
+        self.assertEqual(usage["input_tokens"], 100)
+        self.assertEqual(usage["output_tokens"], 20)
+        self.assertEqual(usage["cache_read_input_tokens"], 80)
+        self.assertEqual(usage["reasoning_tokens"], 7)
+        self.assertEqual(credit, 0.02)
+        empty, credit, _ = translate.usage_from_upstream(None)
+        self.assertEqual(empty["input_tokens"], 0)
+        self.assertEqual(credit, 0.0)
+        clamped, _, _ = translate.usage_from_upstream(
+            {"prompt_tokens": 10, "completion_tokens": 1,
+             "prompt_tokens_details": {"cached_tokens": 50}})
+        self.assertEqual(clamped["cache_read_input_tokens"], 10)
+
+    def test_aggregate_chat(self):
+        chunks = [
+            chat_chunk({"role": "assistant"}),
+            chat_chunk({"reasoning_content": "think"}),
+            chat_chunk({"content": "Hel"}),
+            chat_chunk({"content": "lo"}),
+            chat_chunk({"tool_calls": [{"index": 0, "id": "call_a",
+                                        "type": "function",
+                                        "function": {"name": "get_time",
+                                                     "arguments": "{\"city\":"}}]}),
+            chat_chunk({"tool_calls": [{"index": 0, "function": {
+                "arguments": "\"Paris\"}"}}]}),
+            chat_chunk({}, finish="tool_calls", usage=usage_raw()),
+        ]
+        agg = translate.aggregate_chat(chunks)
+        self.assertEqual(agg["text"], "Hello")
+        self.assertEqual(agg["reasoning"], "think")
+        self.assertEqual(agg["finish_reason"], "tool_calls")
+        self.assertEqual(len(agg["tool_calls"]), 1)
+        self.assertEqual(agg["tool_calls"][0]["id"], "call_a")
+        self.assertEqual(agg["tool_calls"][0]["function"]["name"], "get_time")
+        self.assertEqual(agg["tool_calls"][0]["function"]["arguments"],
+                         "{\"city\":\"Paris\"}")
+        self.assertEqual(agg["upstream_id"], "cmb-1")
+        self.assertEqual(agg["upstream_model"], "m-up")
+        self.assertEqual(agg["usage_raw"]["credit"], 0.02)
+
+    def test_usage_prefers_prompt_cache_hit_tokens(self):
+        # WorkBuddy keeps cache_read_input_tokens at 0 and reports real hits
+        # only in prompt_cache_hit_tokens.
+        raw = {
+            "prompt_tokens": 5536, "completion_tokens": 16, "total_tokens": 5552,
+            "prompt_tokens_details": {"cached_tokens": 0},
+            "completion_tokens_details": {"reasoning_tokens": 0},
+            "prompt_cache_hit_tokens": 5376, "prompt_cache_miss_tokens": 160,
+            "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
+            "prompt_cache_write_tokens": 0, "credit": 0.01, "cached_tokens": 0,
+        }
+        usage, credit, _ = translate.usage_from_upstream(raw)
+        self.assertEqual(usage["input_tokens"], 5536)
+        self.assertEqual(usage["cache_read_input_tokens"], 5376)
+        self.assertEqual(usage["cache_creation_input_tokens"], 0)
+        self.assertEqual(credit, 0.01)
+        shaped = protocol.response_usage(usage)
+        self.assertEqual(shaped["input_tokens_details"]["cached_tokens"], 5376)
+        shape = protocol.chat_usage(usage)
+        self.assertEqual(shape["prompt_tokens_details"]["cached_tokens"], 5376)
+
+    def test_usage_cache_hit_clamped_to_prompt(self):
+        usage, _, _ = translate.usage_from_upstream(
+            {"prompt_tokens": 100, "completion_tokens": 1,
+             "prompt_cache_hit_tokens": 200})
+        self.assertEqual(usage["cache_read_input_tokens"], 100)
+
+    def test_tool_output_images_are_preserved(self):
+        body = {"input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "see image"}]},
+            {"type": "function_call", "call_id": "call_img", "name": "view_image",
+             "arguments": "{\"path\":\"/tmp/a.png\"}"},
+            {"type": "function_call_output", "call_id": "call_img", "output": [
+                {"type": "input_text", "text": "image loaded"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA",
+                 "detail": "low"}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "describe it"}]},
+        ]}
+        payload, _ = translate.responses_to_chat(body, "m")
+        msgs = payload["messages"]
+        self.assertEqual([m["role"] for m in msgs],
+                         ["user", "assistant", "tool", "user", "user"])
+        self.assertEqual(msgs[2]["content"], "image loaded")
+        self.assertEqual(msgs[3]["content"][0]["type"], "text")
+        self.assertEqual(msgs[3]["content"][1]["type"], "image_url")
+        self.assertEqual(msgs[3]["content"][1]["image_url"]["url"],
+                         "data:image/png;base64,AAAA")
+        self.assertEqual(msgs[4]["content"], "describe it")
+
+    def test_custom_tool_input(self):
+        self.assertEqual(translate.custom_tool_input('{"input":"abc"}'), "abc")
+        self.assertEqual(translate.custom_tool_input('not-json'), "not-json")
+        self.assertEqual(translate.custom_tool_input('"plain"'), "plain")
+
+
+class TestStreaming(unittest.TestCase):
+    def _body(self, **extra):
+        return {"model": "demo", "stream": True, "store": False,
+                "include": ["reasoning.encrypted_content"],
+                "input": "hi", **extra}
+
+    def test_responses_sse_text_reasoning_and_usage(self):
+        chunks = [
+            chat_chunk({"reasoning_content": "plan"}),
+            chat_chunk({"content": "Hi "}),
+            chat_chunk({"content": "there"}),
+            chat_chunk({}, finish="stop", usage=usage_raw()),
+        ]
+        info = {}
+        events, ok_layout, ok_seq = parse_sse(
+            streaming.responses_sse(self._body(), "m-up", {}, iter(chunks), info))
+        self.assertTrue(ok_layout)
+        self.assertTrue(ok_seq)
+        types = [e["type"] for e in events]
+        self.assertEqual(types[0], "response.created")
+        self.assertEqual(types[1], "response.in_progress")
+        self.assertEqual(types[-1], "response.completed")
+        self.assertIn("response.reasoning_text.delta", types)
+        self.assertIn("response.output_text.delta", types)
+        text = "".join(e["delta"] for e in events
+                       if e["type"] == "response.output_text.delta")
+        self.assertEqual(text, "Hi there")
+        completed = events[-1]["response"]
+        self.assertEqual(completed["status"], "completed")
+        outs = completed["output"]
+        self.assertEqual([o["type"] for o in outs], ["reasoning", "message"])
+        self.assertEqual(outs[0]["summary"][0]["text"], "plan")
+        self.assertEqual(outs[0]["encrypted_content"], "")
+        self.assertEqual(outs[1]["content"][0]["text"], "Hi there")
+        u = completed["usage"]
+        self.assertEqual(u["input_tokens"], 100)
+        self.assertEqual(u["output_tokens"], 20)
+        self.assertEqual(u["input_tokens_details"]["cached_tokens"], 80)
+        self.assertEqual(u["output_tokens_details"]["reasoning_tokens"], 7)
+        meta = completed["workbuddy_bridge"]
+        self.assertEqual(meta["real_model"], "m-up")
+        self.assertEqual(meta["credits"], 0.02)
+        self.assertEqual(meta["upstream_id"], "cmb-1")
+        self.assertEqual(meta["finish_reason"], "stop")
+        self.assertEqual(info["usage"]["input_tokens"], 100)
+        self.assertTrue(info["completed"])
+        self.assertIsNone(info["error"])
+
+    def test_responses_sse_tool_call_and_namespace(self):
+        chunks = [
+            chat_chunk({"tool_calls": [{"index": 0, "id": "call_9", "type": "function",
+                                        "function": {"name": "ns__spawn",
+                                                     "arguments": ""}}]}),
+            chat_chunk({"tool_calls": [{"index": 0, "function": {
+                "arguments": "{\"x\":1}"}}]}),
+            chat_chunk({}, finish="tool_calls", usage=usage_raw()),
+        ]
+        registry = {"ns__spawn": {"kind": "function", "name": "spawn",
+                                  "namespace": "ns"}}
+        info = {}
+        events, ok_layout, _ = parse_sse(streaming.responses_sse(
+            self._body(tools=[{"type": "namespace", "name": "ns", "tools": [
+                {"type": "function", "name": "spawn", "parameters": {}}]}]),
+            "m-up", registry, iter(chunks), info))
+        self.assertTrue(ok_layout)
+        types = [e["type"] for e in events]
+        self.assertIn("response.function_call_arguments.delta", types)
+        self.assertIn("response.function_call_arguments.done", types)
+        added = [e for e in events if e["type"] == "response.output_item.added"][0]
+        self.assertEqual(added["item"]["type"], "function_call")
+        self.assertEqual(added["item"]["name"], "spawn")
+        self.assertEqual(added["item"]["namespace"], "ns")
+        self.assertEqual(added["item"]["call_id"], "call_9")
+        deltas = "".join(e["delta"] for e in events
+                         if e["type"] == "response.function_call_arguments.delta")
+        self.assertEqual(deltas, "{\"x\":1}")
+        completed = events[-1]["response"]
+        item = completed["output"][0]
+        self.assertEqual(item["type"], "function_call")
+        self.assertEqual(item["name"], "spawn")
+        self.assertEqual(item["namespace"], "ns")
+        self.assertEqual(item["arguments"], "{\"x\":1}")
+        self.assertEqual(item["call_id"], "call_9")
+        self.assertTrue(item["id"].startswith("fc_"))
+
+    def test_responses_sse_custom_tool(self):
+        chunks = [
+            chat_chunk({"tool_calls": [{"index": 0, "id": "call_c",
+                                        "function": {"name": "apply_patch",
+                                                     "arguments": ""}}]}),
+            chat_chunk({"tool_calls": [{"index": 0, "function": {
+                "arguments": "{\"input\":\"*** Begin Patch\"}"}}]}),
+            chat_chunk({}, finish="tool_calls", usage=usage_raw()),
+        ]
+        registry = {"apply_patch": {"kind": "custom", "name": "apply_patch",
+                                    "namespace": None}}
+        info = {}
+        events, ok_layout, _ = parse_sse(streaming.responses_sse(
+            self._body(), "m-up", registry, iter(chunks), info))
+        self.assertTrue(ok_layout)
+        types = [e["type"] for e in events]
+        self.assertIn("response.custom_tool_call_input.done", types)
+        completed = events[-1]["response"]
+        item = completed["output"][0]
+        self.assertEqual(item["type"], "custom_tool_call")
+        self.assertEqual(item["name"], "apply_patch")
+        self.assertEqual(item["input"], "*** Begin Patch")
+        self.assertTrue(item["id"].startswith("ctc_"))
+
+    def test_responses_sse_length_marks_incomplete(self):
+        chunks = [chat_chunk({"content": "cut"}, finish="length",
+                             usage=usage_raw())]
+        info = {}
+        events, _, _ = parse_sse(streaming.responses_sse(
+            self._body(), "m-up", {}, iter(chunks), info))
+        completed = events[-1]["response"]
+        self.assertEqual(completed["status"], "incomplete")
+        self.assertEqual(completed["incomplete_details"]["reason"],
+                         "max_output_tokens")
+
+    def test_responses_sse_upstream_error_emits_failed(self):
+        from backend.upstream import UpstreamError
+
+        def broken():
+            yield chat_chunk({"content": "partial"})
+            raise UpstreamError("connection lost", 502, "server_error",
+                                "upstream_unreachable")
+
+        info = {}
+        events, ok_layout, _ = parse_sse(streaming.responses_sse(
+            self._body(), "m-up", {}, broken(), info))
+        self.assertTrue(ok_layout)
+        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertEqual(events[-1]["response"]["status"], "failed")
+        self.assertIn("connection lost", events[-1]["response"]["error"]["message"])
+        self.assertIn("connection lost", info["error"])
+        self.assertFalse(info.get("completed"))
+
+    def test_responses_sse_empty_stream_fails(self):
+        info = {}
+        events, ok_layout, _ = parse_sse(streaming.responses_sse(
+            self._body(), "m-up", {}, iter([]), info))
+        self.assertTrue(ok_layout)
+        self.assertEqual(events[-1]["type"], "response.failed")
+        self.assertIn("empty stream", info["error"])
+        self.assertFalse(info.get("completed"))
+
+    def test_chat_sse_passthrough(self):
+        chunks = [chat_chunk({"content": "ok"}),
+                  chat_chunk({}, finish="stop", usage=usage_raw())]
+        info = {}
+        raw = b"".join(streaming.chat_sse({}, "m-up", iter(chunks), info)).decode()
+        self.assertTrue(raw.endswith("data: [DONE]\n\n"))
+        data_lines = [l[6:] for l in raw.splitlines()
+                      if l.startswith("data: ") and l[6:] != "[DONE]"]
+        self.assertEqual(len(data_lines), 2)
+        self.assertEqual(json.loads(data_lines[0])["choices"][0]["delta"]["content"], "ok")
+        self.assertEqual(info["credits"], 0.02)
+        self.assertEqual(info["usage"]["cache_read_input_tokens"], 80)
+        self.assertTrue(info["completed"])
+
+    def test_chat_sse_error_midstream(self):
+        def broken():
+            yield chat_chunk({"content": "x"})
+            raise RuntimeError("boom")
+
+        info = {}
+        raw = b"".join(streaming.chat_sse({}, "m-up", broken(), info)).decode()
+        self.assertIn('"error"', raw)
+        self.assertTrue(raw.endswith("data: [DONE]\n\n"))
+        self.assertEqual(info["error"], "boom")
+        self.assertFalse(info.get("completed"))
 
 
 class TestProtocol(unittest.TestCase):
-    def test_extract_messages_filters_internal_and_splits_history(self):
-        body = {
-            "instructions": "You are Codex.",
-            "input": [
-                {"role": "developer", "content": [{"type": "input_text", "text": "<app-context>x</app-context>"}]},
-                {"role": "user", "content": [{"type": "input_text", "text": "<environment_context>cwd</environment_context>"}]},
-                {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
-                {"role": "assistant", "content": [{"type": "output_text", "text": "Hi!"}]},
-                {"role": "user", "content": [{"type": "input_text", "text": "next question"}]},
-            ],
-        }
-        system, prompt = protocol.extract_messages(body)
-        self.assertIsNone(system)
-        self.assertIn("Conversation history", prompt)
-        self.assertIn("hello", prompt)
-        self.assertIn("Hi!", prompt)
-        self.assertTrue(prompt.endswith("next question"))
-        self.assertNotIn("app-context", prompt)
-        self.assertNotIn("environment_context", prompt)
-
-    def test_map_effort(self):
-        self.assertEqual(protocol.map_effort({"reasoning": {"effort": "high"}}), "high")
-        self.assertEqual(protocol.map_effort({"reasoning_effort": "med"}), "medium")
-        self.assertIsNone(protocol.map_effort({"reasoning_effort": "bogus"}))
-        self.assertIsNone(protocol.map_effort({}))
-
     def test_response_usage_shape(self):
-        usage = {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 4,
+        usage = {"input_tokens": 10, "output_tokens": 5,
+                 "cache_read_input_tokens": 4,
                  "cache_creation_input_tokens": 1, "reasoning_tokens": 2}
         u = protocol.response_usage(usage)
         self.assertEqual(u["input_tokens"], 10)
@@ -132,11 +513,12 @@ class TestProtocol(unittest.TestCase):
         self.assertNotIn("prompt_tokens", u)
 
     def test_chat_usage_shape(self):
-        usage = {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 4,
-                 "cache_creation_input_tokens": 1, "reasoning_tokens": 2}
+        usage = {"input_tokens": 10, "output_tokens": 5,
+                 "cache_read_input_tokens": 4, "reasoning_tokens": 2}
         u = protocol.chat_usage(usage)
         self.assertEqual(u["prompt_tokens"], 10)
         self.assertEqual(u["completion_tokens"], 5)
+        self.assertEqual(u["prompt_tokens_details"]["cached_tokens"], 4)
         self.assertNotIn("input_tokens", u)
 
     def test_sse_encoder_four_line_format(self):
@@ -159,147 +541,175 @@ class TestProtocol(unittest.TestCase):
         self.assertEqual(e["error"]["message"], "boom")
 
 
-class TestCliTelemetry(unittest.TestCase):
-    def test_feed_event_channels(self):
-        fb = cli.new_feedback()
-        meta = {"session_id": None, "service_tier": ""}
-        usage = {"input_tokens": 0, "output_tokens": 0,
-                 "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
-
-        cli.feed_event({"type": "system", "subtype": "init", "session_id": "s1",
-                        "apiKeySource": "www.workbuddy.cn", "cwd": "/tmp",
-                        "model": "m", "permissionMode": "default",
-                        "output_style": "default", "tools": ["a", "b"],
-                        "mcp_servers": [], "slash_commands": ["x"]},
-                       fb, usage, meta)
-        self.assertEqual(meta["session_id"], "s1")
-        self.assertEqual(fb["init"]["tools_count"], 2)
-        self.assertEqual(fb["init"]["slash_commands_count"], 1)
-        self.assertEqual(fb["init"]["api_key_source"], "www.workbuddy.cn")
-
-        cli.feed_event({"type": "stream_event", "event": {
-            "type": "message_start",
-            "message": {"usage": {"service_tier": "standard"}}}},
-            fb, usage, meta)
-        self.assertEqual(fb["service_tier"], "standard")
-
-        cli.feed_event({"type": "stream_event", "event": {
-            "type": "message_delta", "usage": {
-                "input_tokens": 10, "output_tokens": 5,
-                "cache_read_input_tokens": 4, "cache_creation_input_tokens": 1}}},
-            fb, usage, meta)
-        self.assertEqual(usage["input_tokens"], 10)
-        self.assertEqual(usage["cache_read_input_tokens"], 4)
-
-        cli.feed_event({
-            "type": "result", "subtype": "success",
-            "usage": {"input_tokens": 10, "output_tokens": 5,
-                      "cache_read_input_tokens": 4,
-                      "cache_creation_input_tokens": 1,
-                      "service_tier": "standard"},
-            "duration_ms": 1200, "duration_api_ms": 1100, "num_turns": 2,
-            "session_id": "s1", "total_cost_usd": 0.01,
-            "permission_denials": [],
-            "modelUsage": {"m": {"inputTokens": 6, "outputTokens": 5,
-                                 "cacheReadInputTokens": 4,
-                                 "cacheCreationInputTokens": 1,
-                                 "contextWindow": 100000,
-                                 "maxOutputTokens": 8000}},
-            "_meta": {
-                "codebuddy.ai/contextUsed": 10,
-                "codebuddy.ai/usageByCategory": {"tools": 3, "version": 1},
-                "codebuddy.ai/finishReason": "stop",
-                "codebuddy.ai/turnUsage": {
-                    "total": {"credits": 0.06, "creditStatus": "known"},
-                    "stages": [{"id": "m:1", "model": "m", "credits": 0.06,
-                                "usage": {"input_tokens": 10}}]}}},
-            fb, usage, meta)
-        self.assertEqual(meta["context_used"], 10)
-        self.assertEqual(meta["finish_reason"], "stop")
-        self.assertEqual(meta["usage_by_category"]["tools"], 3)
-        self.assertEqual(meta["model_usage"]["m"]["contextWindow"], 100000)
-        self.assertEqual(fb["credits"], 0.06)
-        self.assertEqual(fb["credit_status"], "known")
-        self.assertEqual(len(fb["stages"]), 1)
-        self.assertEqual(fb["service_tier"], "standard")
-
-    def test_record_and_summary_capture_telemetry(self):
+class TestStats(unittest.TestCase):
+    def test_record_summary_and_persistence(self):
         with tempfile.TemporaryDirectory() as td:
-            st = stats.Stats(Path(td) / "stats.json")
+            path = Path(td) / "stats.json"
+            st = stats.Stats(path)
             rec = stats.RequestRecord(
-                request_id="r1", ts="2026-01-01T00:00:00", model="m",
-                real_model="m", effort="high", status="ok", latency_ms=1000,
-                usage={"input_tokens": 100, "output_tokens": 20,
-                       "cache_read_input_tokens": 80,
-                       "cache_creation_input_tokens": 5,
-                       "reasoning_tokens": 7},
-                total_cost_usd=0.01, endpoint="/v1/responses", streaming=True)
-            stats.apply_meta(rec, {
-                "duration_ms": 900, "duration_api_ms": 850, "num_turns": 2,
+                request_id="r1", ts="2026-01-01T00:00:00", model="demo",
+                real_model="up-model", effort="high", status="ok",
+                latency_ms=1000, endpoint="/v1/responses", streaming=True)
+            stats.apply_upstream(rec, {
+                "usage": {"input_tokens": 100, "output_tokens": 20,
+                          "cache_read_input_tokens": 80,
+                          "cache_creation_input_tokens": 0,
+                          "reasoning_tokens": 7},
                 "credits": 0.06, "credit_status": "known",
-                "service_tier": "standard", "finish_reason": "stop",
-                "session_id": "s1", "context_used": 100,
-                "usage_by_category": {"tools": 60}, "model_usage": {"m": {}},
-                "permission_denials": [], "init": {"tools_count": 3},
-                "stages": [{"id": "x"}]})
+                "finish_reason": "stop", "upstream_id": "cmb-9",
+                "upstream_model": "up-model", "ttft_ms": 320, "error": None,
+            })
             st.add(rec)
             s = st.summary()
+            self.assertEqual(s["total_requests"], 1)
             self.assertEqual(s["total_credits"], 0.06)
             self.assertEqual(s["avg_latency_ms"], 1000)
-            self.assertEqual(s["avg_api_latency_ms"], 850)
-            self.assertEqual(s["by_model"][0]["credits"], 0.06)
+            self.assertEqual(s["avg_ttft_ms"], 320)
             self.assertEqual(s["cache_hit_rate_pct"], 80.0)
+            self.assertEqual(s["by_model"][0]["model"], "up-model")
+            self.assertEqual(s["by_model"][0]["credits"], 0.06)
+            self.assertEqual(s["by_model"][0]["avg_ttft_ms"], 320)
             row = s["recent"][0]
+            self.assertEqual(row["upstream_id"], "cmb-9")
+            self.assertEqual(row["ttft_ms"], 320)
             self.assertEqual(row["finish_reason"], "stop")
-            self.assertEqual(row["endpoint"], "/v1/responses")
-            self.assertTrue(row["streaming"])
-            self.assertEqual(row["init"]["tools_count"], 3)
-            reloaded = stats.Stats(Path(td) / "stats.json")
+            reloaded = stats.Stats(path)
             self.assertEqual(reloaded.total, 1)
             self.assertEqual(reloaded.summary()["total_credits"], 0.06)
 
-
-class TestPrivacyShield(unittest.TestCase):
-    def test_default_on_injects_native_switches(self):
+    def test_legacy_stats_file_still_loads(self):
         with tempfile.TemporaryDirectory() as td:
-            old = os.environ.get("CODEBUDDY_BRIDGE_PRIVACY")
-            os.environ["CODEBUDDY_BRIDGE_PRIVACY"] = str(Path(td) / "privacy.json")
-            try:
-                self.assertTrue(privacy.is_enabled())
-                env = privacy.apply_env({})
-                self.assertEqual(env["DISABLE_TELEMETRY"], "1")
-                self.assertEqual(env["DISABLE_GALILEO"], "1")
-                self.assertEqual(env["CODEBUDDY_DISABLE_TRACE_COLLECTOR"], "1")
-                self.assertEqual(env["OTEL_TRACES_EXPORTER"], "none")
-                self.assertIn("DISABLE_TELEMETRY", privacy.status()["vars"])
-                cli_env = cli.cli_env()
-                self.assertEqual(cli_env["DISABLE_TELEMETRY"], "1")
-                self.assertEqual(cli_env["DISABLE_GALILEO"], "1")
-            finally:
-                if old is None:
-                    os.environ.pop("CODEBUDDY_BRIDGE_PRIVACY", None)
-                else:
-                    os.environ["CODEBUDDY_BRIDGE_PRIVACY"] = old
+            path = Path(td) / "stats.json"
+            payload = {
+                "total": 1, "failed": 0,
+                "recent": [{
+                    "request_id": "old", "ts": "2026-01-01T00:00:00",
+                    "model": "auto", "real_model": "m", "effort": "high",
+                    "status": "ok", "latency_ms": 100,
+                    "usage": {"input_tokens": 1, "output_tokens": 1,
+                              "cache_read_input_tokens": 0,
+                              "cache_creation_input_tokens": 0,
+                              "reasoning_tokens": 0},
+                    "total_cost_usd": 0.0, "error": None, "endpoint": "/v1/responses",
+                    "streaming": True, "duration_ms": 90, "duration_api_ms": 80,
+                    "num_turns": 1, "credits": 0.01, "credit_status": "known",
+                    "service_tier": "standard", "finish_reason": "stop",
+                    "session_id": "s", "context_used": 10,
+                    "usage_by_category": {}, "model_usage": {},
+                    "permission_denials": [], "init": {}, "stages": [],
+                }],
+            }
+            path.write_text(json.dumps(payload))
+            st = stats.Stats(path)
+            self.assertEqual(st.total, 1)
+            self.assertEqual(st.summary()["recent"][0]["upstream_id"], "")
 
-    def test_toggle_off_stops_injection(self):
-        with tempfile.TemporaryDirectory() as td:
-            old = os.environ.get("CODEBUDDY_BRIDGE_PRIVACY")
-            os.environ["CODEBUDDY_BRIDGE_PRIVACY"] = str(Path(td) / "privacy.json")
-            try:
-                self.assertFalse(privacy.set_enabled(False))
-                self.assertFalse(privacy.is_enabled())
-                env = {"DISABLE_TELEMETRY": "0"}
-                privacy.apply_env(env)
-                self.assertEqual(env, {"DISABLE_TELEMETRY": "0"})
-                self.assertEqual(privacy.status()["vars"], [])
-                self.assertTrue(privacy.set_enabled(True))
-                self.assertTrue(privacy.is_enabled())
-                self.assertEqual(privacy.apply_env({})["DISABLE_TELEMETRY"], "1")
-            finally:
-                if old is None:
-                    os.environ.pop("CODEBUDDY_BRIDGE_PRIVACY", None)
-                else:
-                    os.environ["CODEBUDDY_BRIDGE_PRIVACY"] = old
+
+class TestFrontendAssets(unittest.TestCase):
+    def test_html_ids_unique_and_js_references_exist(self):
+        html = (ROOT / "frontend/index.html").read_text()
+        ids = re.findall(r'id="([^"]+)"', html)
+        self.assertEqual(len(ids), len(set(ids)),
+                         f"duplicate ids: {[i for i in set(ids) if ids.count(i) > 1]}")
+        js = (ROOT / "frontend/app.js").read_text()
+        refs = set(re.findall(r"\$\('([^']+)'\)", js))
+        self.assertEqual(refs - set(ids), set(), "app.js references missing element ids")
+        self.assertIn("__GUI_BUILD__", html)
+        self.assertIn("addRow()", html)
+        self.assertIn("首字", html)
+
+    def test_assets_do_not_reference_removed_cli_or_privacy(self):
+        for name in ("index.html", "app.js"):
+            text = (ROOT / "frontend" / name).read_text().lower()
+            for stale in ("privacy", "cli --model", "cli_bin", "toggleprivacy"):
+                self.assertNotIn(stale, text, f"{name} still references {stale}")
+
+
+class TestRouteCookie(unittest.TestCase):
+    def setUp(self):
+        upstream._route_jar.clear()
+
+    def tearDown(self):
+        upstream._route_jar.clear()
+
+    def test_parse_cookie_attributes(self):
+        value, expires = upstream._parse_route_cookie(
+            "tgw_l7_route=abc123; Max-Age=60; Path=/; Secure")
+        self.assertEqual(value, "abc123")
+        self.assertGreater(expires, __import__("time").time())
+        value, _ = upstream._parse_route_cookie("other=1; Path=/")
+        self.assertIsNone(value)
+
+    def test_jar_is_scoped_by_account_and_session(self):
+        header = "tgw_l7_route=routeA; Max-Age=120; Path=/; Secure"
+        upstream.store_route_cookie("key-1", "sess-1", [header])
+        self.assertEqual(upstream.get_route_cookie("key-1", "sess-1"), "routeA")
+        self.assertIsNone(upstream.get_route_cookie("key-1", "sess-2"))
+        self.assertIsNone(upstream.get_route_cookie("key-2", "sess-1"))
+        upstream.store_route_cookie("key-1", "sess-1",
+                                    ["tgw_l7_route=routeB; Max-Age=120; Path=/"])
+        self.assertEqual(upstream.get_route_cookie("key-1", "sess-1"), "routeB")
+
+    def test_expired_cookie_is_dropped(self):
+        upstream.store_route_cookie("key-1", "sess-1",
+                                    ["tgw_l7_route=old; Max-Age=0; Path=/"])
+        self.assertIsNone(upstream.get_route_cookie("key-1", "sess-1"))
+
+
+class _FakeResp:
+    def __init__(self, lines):
+        self.lines = list(lines)
+
+    def readline(self):
+        return self.lines.pop(0) if self.lines else b""
+
+    def close(self):
+        pass
+
+
+class _FakeConn:
+    def close(self):
+        pass
+
+
+class TestStreamIntegrity(unittest.TestCase):
+    def _stream(self, lines):
+        obj = object.__new__(upstream.UpstreamStream)
+        obj.resp = _FakeResp([line.encode() for line in lines])
+        obj.conn = _FakeConn()
+        return obj
+
+    def test_truncated_stream_raises(self):
+        chunk = json.dumps(chat_chunk({"content": "partial"}))
+        stream = self._stream([f"data: {chunk}\n"])
+        with self.assertRaises(upstream.UpstreamError) as ctx:
+            list(stream)
+        self.assertEqual(ctx.exception.code, "upstream_truncated")
+
+    def test_done_terminated_stream_ok(self):
+        chunk = json.dumps(chat_chunk({"content": "ok"}))
+        stream = self._stream([f"data: {chunk}\n", "data: [DONE]\n"])
+        items = list(stream)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["choices"][0]["delta"]["content"], "ok")
+
+    def test_session_key_prefers_prompt_cache_key(self):
+        key = server.Bridge._session_key({"prompt_cache_key": "pc-1",
+                                          "user": "u"})
+        self.assertEqual(key, "pc-1")
+
+    def test_session_key_falls_back_to_codex_metadata(self):
+        meta = {"x-codex-turn-metadata": json.dumps({"session_id": "sess-42"})}
+        self.assertEqual(server.Bridge._session_key({"client_metadata": meta}),
+                         "sess-42")
+        self.assertEqual(server.Bridge._session_key({"user": "alice"}), "alice")
+        self.assertEqual(server.Bridge._session_key({}), "default")
+
+    def test_previous_response_id_is_rejected(self):
+        status, body, _ = asyncio.run(server.Bridge.handle_responses(
+            None, {"previous_response_id": "resp_1", "input": "hi"}))
+        self.assertEqual(status, 400)
+        self.assertEqual(body["error"]["code"], "unsupported_parameter")
 
 
 class TestPythonBootstrap(unittest.TestCase):
@@ -353,28 +763,29 @@ class TestPythonBootstrap(unittest.TestCase):
             self.assertEqual(out, str(runtime))
             override = Path(td) / "custom-python"
             self._fake_python(override)
-            rc, out = self._resolve(home, root, {"CODEBUDDY_PYTHON": str(override)})
+            rc, out = self._resolve(home, root, {"WORKBUDDY_PYTHON": str(override)})
             self.assertEqual(rc, 0)
             self.assertEqual(out, str(override))
 
 
-class TestCliCandidates(unittest.TestCase):
-    def test_candidates_non_empty(self):
-        self.assertTrue(len(config.cli_candidates()) > 0)
+class TestWorkBuddyDiscovery(unittest.TestCase):
+    def test_product_json_candidates_non_empty(self):
+        self.assertTrue(len(config.product_json_candidates()) > 0)
 
-    def test_detect_cli_env_override(self):
+    def test_product_json_env_override(self):
+        from backend import models
         with tempfile.TemporaryDirectory() as td:
-            fake = Path(td) / "codebuddy"
-            fake.write_text("x")
-            old = os.environ.get("CODEBUDDY_CLI")
-            os.environ["CODEBUDDY_CLI"] = str(fake)
+            fake = Path(td) / "product.json"
+            fake.write_text('{"models": []}')
+            old = os.environ.get("WORKBUDDY_PRODUCT_JSON")
+            os.environ["WORKBUDDY_PRODUCT_JSON"] = str(fake)
             try:
-                self.assertEqual(config.detect_cli(), str(fake))
+                self.assertEqual(models.product_config_path(), fake)
             finally:
                 if old is None:
-                    os.environ.pop("CODEBUDDY_CLI", None)
+                    os.environ.pop("WORKBUDDY_PRODUCT_JSON", None)
                 else:
-                    os.environ["CODEBUDDY_CLI"] = old
+                    os.environ["WORKBUDDY_PRODUCT_JSON"] = old
 
 
 if __name__ == "__main__":

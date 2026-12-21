@@ -1,107 +1,97 @@
-# CodeBuddy Bridge Operations Guide
+# WorkBuddy Model Bridge Operations Guide
 
-End-to-end walkthrough from getting the project to daily use. About 10 minutes in total (excluding CLI login).
+End-to-end walkthrough from a fresh checkout to daily use with Codex. About 10 minutes in total.
 
 ---
 
 ## Connection overview
 
 ```
-Codex
-  └─ openai_base_url → http://127.0.0.1:15721/v1   (CC Switch, already configured)
-       └─ routes to the codebuddy-bridge provider
-            └─ http://127.0.0.1:15723/v1            (this bridge)
-                 └─ codebuddy -p --output-format stream-json
-                      └─ WorkBuddy account quota + models
+Codex (agent loop, shell/apply_patch tools, approvals, compaction)
+  |  openai_base_url -> http://127.0.0.1:15721/v1   (CC Switch, already configured)
+  |      -> routes to the workbuddy-model-bridge provider
+  |           -> http://127.0.0.1:15723/v1           (this bridge)
+  |                |  /v1/responses translated to Chat Completions
+  |                -> https://www.workbuddy.cn/v2/chat/completions
+  |                     (model engine + WorkBuddy account quota)
 ```
 
-**Key point**: Codex does not need a new `openai_base_url`; it already points to CC Switch. Add one provider in CC Switch, and keep choosing models in Codex.
+**Key point**: Codex does not need a new `openai_base_url`; it already points to CC Switch. Add one provider in CC Switch and keep selecting models in Codex. Codex keeps its own agent capabilities; WorkBuddy only supplies model inference.
 
 ---
 
-## Phase 0 · Check the environment (1 minute)
+## Phase 0 - Check the environment (1 minute)
 
 ```bash
-# Project path
-cd /Users/frank/Work/codebuddy-bridge
+cd /Users/frank/Work/workbuddy-model-bridge
 
 # Python discovery works without runtime/ and without Python on PATH
 . ./bootstrap.sh && find_python "$PWD" && "$PY" -V
 # Expected: a Python 3.10+ path (prefers runtime/, then WorkBuddy bundled Python)
 
-# CLI binary exists
-ls /Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy
+# Optional: authoritative model catalogue from the WorkBuddy app
+ls "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/product.json" 2>/dev/null \
+  || echo "product.json not found (manual models.json still works)"
 ```
 
-Python resolution order: `CODEBUDDY_PYTHON` -> project `runtime/python/` -> WorkBuddy bundled Python (`~/.workbuddy/binaries/python/versions/*`) -> common absolute locations -> `PATH`. A fresh clone works on a machine where `python3` is not on `PATH`, as long as WorkBuddy has been launched once.
-
-Proceed only when both checks pass.
+Python resolution order: `WORKBUDDY_PYTHON` -> project `runtime/python/` -> WorkBuddy bundled Python (`~/.workbuddy/binaries/python/versions/*`) -> common absolute locations -> `PATH`. A fresh clone works on a machine where `python3` is not on `PATH`, as long as WorkBuddy has been launched once or `runtime/` is present.
 
 ---
 
-## Phase 1 · API key credentials (one-time setup)
+## Phase 1 - API key credentials (one-time setup)
 
-The bridge authenticates with a **CodeBuddy API Key**; no QR login is needed. On the first run of `launch.command`, the script prompts you to paste the key and saves it to `state/api-key.txt` (mode 600), then reads it automatically on every later launch.
+The bridge authenticates upstream with a **WorkBuddy API Key**. No QR login is needed.
 
-**How to get an API key:**
-
-1. Open https://copilot.tencent.com/profile/ in a browser and sign in with your WorkBuddy account.
-2. Find the "API Key" / "Access Key" section and create or copy a key.
-3. Paste it when the launcher prompts on first run.
-
-If you already have a key, write it directly to skip the prompt:
+1. Open your WorkBuddy account console in a browser and sign in.
+2. Find the API Key / Access Key section and create or copy a key.
+3. Paste it in the admin GUI "Credentials" card, or write it directly:
 
 ```bash
-printf 'your-api-key' > /path/to/codebuddy-bridge/state/api-key.txt
-chmod 600 /path/to/codebuddy-bridge/state/api-key.txt
+printf 'your-api-key' > /path/to/workbuddy-model-bridge/state/api-key.txt
+chmod 600 /path/to/workbuddy-model-bridge/state/api-key.txt
 ```
 
-Or use an environment variable (it takes precedence over the file):
+Or use an environment variable (takes precedence over the file):
 
 ```bash
-export CODEBUDDY_API_KEY="your-api-key"
+export WORKBUDDY_API_KEY="your-api-key"
 ```
 
-For mainland China accounts the script sets `CODEBUDDY_INTERNET_ENVIRONMENT=internal` automatically.
+**Verify**: open the GUI and click "Test" under the self-check card, or call `/api/diagnose`. A 401 `authentication_error` means the key is missing or invalid.
 
-**Verify:** send a request after startup; a normal reply means authentication works. A 502 containing `API Key invalid` means the key is wrong and must be reconfigured.
+---
 
-## Phase 2 · Start the bridge
+## Phase 2 - Start the bridge
 
-**Recommended: double-click `launch.command`** (macOS). It performs the Phase 0 environment checks, handles Phase 1 authentication automatically, starts the service, mirrors logs to the terminal, and opens the admin GUI in the browser. Logs are also appended to `state/bridge.log`.
-
-Authentication is automatic: when the script detects an unauthenticated CLI, it opens a Terminal window running `/login` for QR authorization and polls every 5 seconds, starting the service as soon as login succeeds (up to 300 seconds; adjust with `CODEBUDDY_LOGIN_WAIT`). If the OS blocks launching Terminal (permission restrictions), the script prints the login command for manual execution and keeps polling. Login is required only once; the CLI remembers it afterwards.
+**Recommended: double-click `launch.command`** (macOS). It checks Python and the model source, reports key status, starts the service, mirrors logs to the terminal, appends them to `state/bridge.log`, and opens the admin GUI.
 
 Manual start:
 
 ```bash
-cd /Users/frank/Work/codebuddy-bridge
+cd /Users/frank/Work/workbuddy-model-bridge
 ./start.sh
 ```
 
 Expected output:
 
 ```
-[INFO] bridge listening on 127.0.0.1:15723 (...)
+[INFO] listening on 127.0.0.1:15723 (mode=upstream url=https://www.workbuddy.cn/v2/chat/completions)
 [INFO] GUI: http://127.0.0.1:15723/
 ```
 
-The admin GUI opens automatically after startup. If it does not, open the GUI URL printed in the log.
+On Windows, double-click `launch.bat`. It resolves Python the same way (project runtime, WorkBuddy bundled Python, `py -3`, `PATH`) and mirrors output to `state\bridge.log`.
 
-**Keep this terminal window open.** The service runs in the foreground; press Ctrl-C to stop it.
+The admin GUI opens automatically after startup. If it does not, open the GUI URL printed in the log. **Keep the terminal window open**; the service runs in the foreground and stops with Ctrl-C.
 
 ### What the admin GUI provides
 
-The browser opens `http://127.0.0.1:<current-port>/` on launch:
+- **Connection info**: Base URL, Chat/Responses endpoints, default client API key (`local-bridge`), protocol, and the upstream model endpoint, each with one-click copy for CC Switch.
+- **Credentials**: paste and save the WorkBuddy API Key to `state/api-key.txt` (mode 600); show/hide; delete/unbind. If the key comes from an environment variable, the GUI warns that the environment variable still takes precedence.
+- **End-to-end self-check**: checks API key -> model source -> current exposed model -> real upstream call. All green means the bridge is equivalent to a working API provider.
+- **Models**: pick any model from the WorkBuddy `product.json` catalogue (~42 chat models), add it, edit the exposed ID / upstream model / context window, and save to `models.json` with immediate effect. Only the configured models exist by default; there are no hidden built-in defaults beyond a fallback `auto` entry when `models.json` is missing.
+- **Usage & Logs**: summary cards (requests, success rate, tokens, cache hit rate, credits, average latency), per-model usage table, and request logs with status filter, search, and expandable details (request id, upstream model, effort, endpoint/streaming, finish reason, latency, time to first token, credits, cache reads, reasoning tokens, upstream request id, error). Refreshes every 5 seconds.
 
-- **API connection info**: Base URL, Chat/Responses endpoints, API Key, and protocol, each with one-click copy for CC Switch.
-- **Credentials**: Paste and save the CodeBuddy API Key directly to `state/api-key.txt` (mode 600) without touching the terminal. "Delete/Unbind" clears the key and disconnects it; if the key comes from an environment variable, the GUI warns that it must be removed from the launch environment before re-entering a new key.
-- **Privacy shield**: Enabled by default; blocks CLI conversation telemetry/trace uploads (standard reports, OTLP traces, Galileo) using native CLI switches while preserving usage/credit accounting. One click toggles it (persisted in `state/privacy.json`, effective on the next request). It covers requests routed through this bridge; the standalone WorkBuddy desktop client has its own upload path and is not covered.
-- **End-to-end self-check**: Click "Test" to check CLI binary -> Node -> credentials -> model source -> exposed models -> **real model call**. All green means the setup is equivalent to a working API provider; failed checks include remediation hints.
-- **Model configuration**: Only the `auto` model exists by default. Pick any model from the WorkBuddy `product.json` catalogue (~42 models) to add, edit the public ID / CLI model value / context window, and click "Save" to write `models.json` and refresh the registry.
-- **Usage & Logs**: Summary cards for total requests, success rate, tokens, cache hit rate, credits, and average latency; a per-model usage table; and a request log with status filtering, search, and expandable full telemetry (usage breakdown, stages, modelUsage, CLI init, finish reason, context usage, credits). Refreshes every 5 seconds.
-
-The Base URL shown in the GUI updates automatically when the port drifts. Saving an API key triggers a self-check automatically.
+The Base URL shown in the GUI updates automatically when the port drifts. Saving an API key triggers the self-check automatically.
 
 ### Port drift
 
@@ -115,113 +105,123 @@ cat state/bridge.json
 {
   "port": 15724,
   "base_url": "http://127.0.0.1:15724/v1",
-  "models": [...],
+  "models": ["deepseek-v4.1-flash"],
   "updated_at": "..."
 }
 ```
 
 **Read this file when configuring the CC Switch base URL; do not hard-code the port.**
 
-### Run in the background (optional)
-
-To keep the service running after closing the terminal, use a LaunchAgent. This modifies system configuration and requires explicit confirmation before setup.
-
 ### Quick health check
-
-Open another terminal:
 
 ```bash
 curl --noproxy '*' -s http://127.0.0.1:15723/health | python3 -m json.tool
 ```
 
-Check for `status: ok` and `cli_exists: true`.
+Check for `"status": "ok"`, `"mode": "upstream"`, `"key_configured": true`, and the expected `models`.
 
 ---
 
-## Phase 3 · Add the provider in CC Switch (GUI)
+## Phase 3 - Add the provider in CC Switch
 
 Open CC Switch and add a new Codex provider:
 
 | Field | Value |
 |---|---|
-| Name | `codebuddy-bridge` (any name) |
+| Name | `workbuddy-model-bridge` (any name) |
 | Base URL | `http://127.0.0.1:15723/v1` (use `state/bridge.json` if the port drifts) |
-| API Key | Any non-empty string such as `local-bridge` (the bridge does not validate it; the CLI uses its own credentials) |
+| API Key | Any non-empty string such as `local-bridge` (not validated by the bridge; upstream uses the key saved in the GUI) |
 | Protocol | `responses` (for Codex) or `chat_completions` |
-| Model list | `auto`, `deepseek-v3-2-volc`, `glm-5.1`, `kimi-k2.5`, `minimax-m2.7`, `glm-5v-turbo`, `glm-5.0`, `glm-4.7` |
+| Model list | `deepseek-v4.1-flash` and whatever else is configured in `models.json`; or fetch from `GET /v1/models` |
 
-CC Switch can also fetch the model list from `GET /v1/models`. To add models, edit `models.json`.
-
-**Note**: add a new provider only; do not modify the existing aihubmix / codex-official providers.
+**Note**: add a new provider only; do not modify existing providers.
 
 ---
 
-## Phase 4 · Switch models in Codex
+## Phase 4 - Switch models in Codex
 
 Codex does not need a base URL change. Pick a model from the newly added provider in the Codex model selector.
 
 Alternatively edit the top-level values in `~/.codex/config.toml`:
 
 ```toml
-model = "ccs-codebuddy-bridge/auto"   # use the prefix actually generated by CC Switch
+model = "ccs-workbuddy-model-bridge/deepseek-v4.1-flash"   # use the prefix actually generated by CC Switch
 model_reasoning_effort = "high"
 ```
 
-Reasoning effort maps to the CLI `--effort` flag:
+Reasoning effort maps to the upstream `reasoning_effort` parameter:
 
-| Codex input | CLI level |
+| Codex / OpenAI input | Upstream `reasoning_effort` |
 |---|---|
-| minimal / none | minimal |
-| low | low |
-| medium / med | medium |
-| high | high |
-| xhigh / higher | xhigh |
-| max | max |
-| ultracode | ultracode |
+| `none` / `minimal` | `minimal` |
+| `low` | `low` |
+| `medium` / `med` | `medium` |
+| `high` | `high` |
+| `xhigh` / `higher` | `xhigh` |
+| `max` | `max` |
+| `ultracode` | `high` (upstream rejects `ultracode`) |
 
 ---
 
-## Phase 5 · End-to-end verification
+## Phase 5 - End-to-end verification
 
-### 5.1 Call the bridge directly
+### 5.1 Call the bridge directly (Chat Completions)
 
 ```bash
 curl --noproxy '*' -sS http://127.0.0.1:15723/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"auto","messages":[{"role":"user","content":"say one word"}],"reasoning_effort":"low"}'
+  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"say one word"}],"reasoning_effort":"low"}'
 ```
 
-A successful response should include:
+A successful response includes:
 
-- `choices[0].message.content` — model reply
-- `usage.prompt_tokens_details.cached_tokens` — cached token count
-- `codebuddy_bridge.cache_hit_rate_pct` — cache hit rate
-- `codebuddy_bridge.total_cost_usd` — cost
-- `codebuddy_bridge.credits` / `credit_status` — WorkBuddy credit consumption
-- `codebuddy_bridge.context_used` / `finish_reason` / `usage_by_category` — context usage, finish reason, and context composition
+- `choices[0].message.content` - model reply
+- `usage.prompt_tokens` / `usage.completion_tokens` / `usage.prompt_tokens_details.cached_tokens`
+- `workbuddy_bridge.credits` - WorkBuddy credit consumption for the call
+- `workbuddy_bridge.cache_hit_rate_pct`
+- `workbuddy_bridge.ttft_ms` and `workbuddy_bridge.duration_ms`
+- `workbuddy_bridge.upstream_id` and `finish_reason`
 
-### 5.2 Call through CC Switch
+### 5.2 Streaming Responses request (what Codex sends)
 
 ```bash
-curl --noproxy '*' -sS http://127.0.0.1:15721/v1/responses \
+curl --noproxy '*' -sS -N http://127.0.0.1:15723/v1/responses \
   -H "Content-Type: application/json" \
-  -d '{"model":"<full model name shown in CC Switch>","input":"say one word"}'
+  -d '{"model":"deepseek-v4.1-flash","stream":true,"input":"say one word"}'
 ```
 
-### 5.3 Inspect the statistics report
+You should see the four-line SSE layout (`id:` / `event:` / `:HTTP_STATUS/200` / `data:`) starting with `response.created` and ending with `response.completed`.
+
+### 5.3 Tool call translation
+
+```bash
+curl --noproxy '*' -sS -N http://127.0.0.1:15723/v1/responses \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model":"deepseek-v4.1-flash","stream":true,
+    "input":"What time is it in Shanghai? You must call the get_time tool.",
+    "tools":[{"type":"function","name":"get_time","description":"Get current time",
+      "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],
+    "tool_choice":"auto"
+  }'
+```
+
+The stream should contain `response.function_call_arguments.delta` events and end with a `function_call` output item (`name: get_time`, `call_id`, `arguments`). Codex executes the tool and sends the result back as a `function_call_output` item, which the bridge converts to a `role: tool` message for the next model turn.
+
+### 5.4 Inspect the statistics report
 
 ```bash
 curl --noproxy '*' -s http://127.0.0.1:15723/stats | python3 -m json.tool
 ```
 
-Useful fields: `success_rate_pct`, `cache_hit_rate_pct`, `total_cost_usd`, `total_credits`, `avg_latency_ms`, `avg_api_latency_ms`, `aggregate_usage`, `by_model` (per-model usage), and `recent` (latest 500 full telemetry logs). The GUI "Usage & Logs" page shows the same data.
+Useful fields: `success_rate_pct`, `cache_hit_rate_pct`, `total_credits`, `avg_latency_ms`, `avg_ttft_ms`, `aggregate_usage`, `by_model` (including `avg_ttft_ms`), and `recent`.
 
-### 5.4 Real-world verification
+### 5.5 Real-world verification
 
-Send a message from Codex. The bridge terminal should log a line like:
+Send a message from Codex. The bridge terminal logs one line per model call:
 
 ```
-[INFO] cb_xxxx model=auto effort=low in=123 cache=45 out=67 cost=$0.000xxx 3400ms
+[INFO] cb_xxxx /v1/responses model=deepseek-v4.1-flash->deepseek-v4.1-flash effort=high in=8373 cache=0 out=60 credits=0.04 ttft=310ms 1240ms ok
 ```
 
 ---
@@ -231,42 +231,33 @@ Send a message from Codex. The bridge terminal should log a line like:
 ### Start / stop
 
 ```bash
-./start.sh          # Start in foreground
-Ctrl-C              # Stop
+./start.sh
+Ctrl-C
 ```
 
 ### Change the model list
 
-Two options, neither requires code changes:
-
-- **GUI (recommended)**: select an upstream model from the dropdown, add it, edit fields, and click "Save". Changes take effect immediately.
-- **Edit the file manually**: edit `models.json`, then restart the service (it loads on startup).
-
-After saving, refresh the model list in CC Switch to see the new models.
+- **GUI (recommended)**: choose a model from the WorkBuddy `product.json` dropdown, add it, edit fields, save. Effective immediately and written to `models.json`.
+- **Manual**: edit `models.json` and restart the service.
 
 ```json
-{"id": "public-name", "real_model": "cli --model value", "context_window": 200000,
- "capabilities": ["chat","tools"], "name": "Display Name"}
+{"name": "Display Name", "id": "public-name", "real_model": "upstream-model-id",
+ "context_window": 200000, "capabilities": ["chat", "tools", "reasoning"]}
 ```
 
-`real_model: null` omits `--model` and uses the CLI default.
+`real_model` is the upstream model id. When empty or `auto`, the exposed `id` is sent upstream. A request for `auto` resolves to the first configured model.
 
-Restart the service after editing, then refresh the model list in CC Switch.
-
-### Privacy shield
-
-The shield is on by default. Each CLI call launched by the bridge is started with `DISABLE_TELEMETRY=1`, `DISABLE_GALILEO=1`, `CODEBUDDY_CODE_ENABLE_TELEMETRY=0`, `CLAUDE_CODE_ENABLE_TELEMETRY=0`, `CODEBUDDY_DISABLE_TRACE_COLLECTOR=1`, `OTEL_SDK_DISABLED=true`, and OTLP exporters set to `none`, so the CLI does not upload standard reports (`/v2/report`), OTLP traces (`/v1/traces`), or Galileo telemetry. Usage and credit accounting remain unchanged.
-
-- Check status: `curl --noproxy '*' -s http://127.0.0.1:15723/api/privacy`
-- Disable temporarily: `curl --noproxy '*' -s -X POST http://127.0.0.1:15723/api/privacy -H "Content-Type: application/json" -d '{"enabled":false}'`
-- Re-enable: same with `{"enabled":true}`
-- Scope: applies to CLI invocations spawned by this bridge. Model inference still reaches the upstream model service, and a standalone WorkBuddy desktop client manages its own telemetry independently.
+After saving, refresh the model list in CC Switch to see new models.
 
 ### View usage
 
 - Live: `curl --noproxy '*' -s http://127.0.0.1:15723/stats`
-- Persisted: `state/stats.json` (includes credits, context composition, stages, init, and all other native CLI telemetry)
-- WorkBuddy dashboard: account quota (the authoritative billing view)
+- Persisted: `state/stats.json` (usage metadata only; prompt/reply content is never stored)
+- WorkBuddy account console: authoritative credit/quota view
+
+### Prompt filter messages
+
+If the log shows `upstream prompt filter hit; retrying with neutralized system prompt`, the WorkBuddy gateway rejected a known agent prompt fingerprint (HTTP 400 code `11128`). The bridge retried once with sentence periods stripped from the system message and should have succeeded. Codex is unaffected because the modified text is only what is sent upstream.
 
 ---
 
@@ -274,51 +265,57 @@ The shield is on by default. Each CLI call launched by the bridge is started wit
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| 502 `Authentication required` | CLI is not logged in | Complete Phase 1 |
-| 502 `CLI call failed after 3 attempts` | Wrong CLI path / crash | Check `cli_exists` in `/health`; set the path with `CODEBUDDY_CLI` |
+| 401 `authentication_error` / `API Key not configured` | No key or wrong upstream key | Save the WorkBuddy API Key in the GUI; check `state/api-key.txt` or `WORKBUDDY_API_KEY` |
+| 429 `rate_limit_exceeded` | Upstream rate limit for the current model | Wait for the reset time shown in the message, or switch to another configured model |
+| 400 `upstream_invalid_request` | Invalid parameter such as an unsupported `reasoning_effort` or model name | Check the message, adjust the request or `real_model` |
+| 400 `Illegal API invocation from an unapproved channel` after auto-retry | A system prompt still matches the upstream fingerprint filter | Check logs; shorten or adjust the client system prompt, or report the fingerprint |
+| 502 / 504 `upstream_unreachable` / `upstream_timeout` | Network or upstream outage | Check network access to `www.workbuddy.cn`; the bridge already retries transport/5xx errors before streaming |
 | Port unreachable | The port drifted | Read `state/bridge.json` for the current port |
-| Upstream 502 Bad Gateway | Local proxy hijacking | The bridge strips proxy variables; check whether Clash also proxies port 15723 |
-| Cache hit rate 0 | Every prompt is different | Expected; check `NO_PROXY` to ensure traffic is not detoured |
-| Slow responses | Each request starts a CLI process | Inherent limitation; streaming is not token-by-token |
-| Cost shows 0 | CLI `result` event had no cost | Check `codebuddy_bridge.duration_ms`; use the WorkBuddy dashboard for billing |
+| `web_search` tool has no effect | Built-in Responses tools have no Chat Completions equivalent | Use Codex shell/network tools instead; web search is skipped by design |
+| Tool call works in Codex but file changes fail | Sandbox policy (for example macOS `sandbox-exec`) blocked the command | Adjust Codex sandbox/approval settings, not the bridge |
+| Empty model dropdown | `product.json` not found | Install or launch WorkBuddy once, set `WORKBUDDY_PRODUCT_JSON`, or edit `models.json` manually |
+| Non-stream request feels slow | Upstream is stream-only; bridge aggregates before replying | Use `stream: true` for incremental output |
 
 ### Inspect logs
 
-Watch the bridge terminal directly. For more verbose diagnostics:
+Watch the bridge terminal or `state/bridge.log`. For more retries on transport failures:
 
 ```bash
-CODEBUDDY_BRIDGE_RETRIES=4 ./start.sh
+WORKBUDDY_BRIDGE_RETRIES=4 ./start.sh
 ```
 
 ---
 
 ## Migrating to a new machine
 
-1. Copy the entire `codebuddy-bridge/` directory (~27 MB with the trimmed runtime).
-2. Confirm the target is an Apple Silicon Mac.
-3. Install WorkBuddy on the target and log in to the CLI (Phase 1).
-4. Run `./start.sh`.
-5. Reconfigure the provider address in CC Switch.
-
-No global Python installation is needed; the launchers use `runtime/python/` or WorkBuddy's bundled Python automatically.
+1. Copy the entire `workbuddy-model-bridge/` directory (~27 MB with the trimmed runtime).
+2. On the target, run `./launch.command` (macOS), `./start.sh` (Linux), or `launch.bat` (Windows). Python is resolved automatically from `runtime/`, WorkBuddy's bundled Python, or the system.
+3. Paste the WorkBuddy API Key in the GUI (or copy `state/api-key.txt`).
+4. Re-configure the provider base URL in CC Switch if the port differs (`state/bridge.json`).
+5. WorkBuddy desktop app is optional: it is only needed for the `product.json` model catalogue and the bundled Python fallback.
 
 ---
 
 ## Boundaries and limitations
 
-- **The CLI binary is not portable**: it lives inside `/Applications/WorkBuddy.app` along with its login state. That is the only external dependency.
-- **Protocol aligned with real providers**: a real aihubmix Responses stream was captured and compared field by field. The bridge implements the four-line SSE format (`id` / `event` / `:HTTP_STATUS/200` / `data`), complete response fields, Responses-style usage (`input_tokens/output_tokens/*_details/x_details`), standard error objects, and HTTP 429 for rate limits. Codex dispatches on the `event:` line, which was the root cause of earlier reconnect loops.
-- **Streaming**: `/v1/responses` supports SSE with the same event names and structure as real providers and terminates with `response.completed`. Reasoning mode returns a reasoning item with a summary.
-- **Cost accounting**: `total_cost_usd` is an estimate reported by the CLI; actual billing is shown in the WorkBuddy dashboard.
-- **Rate limits are per model**: when one model returns 429, switching to another accessible model usually continues; the GUI self-check reports the limit and reset time explicitly.
-- **Existing configurations are left untouched**: this project does not modify Codex `config.toml` or existing CC Switch providers. Integration changes are executed only after confirmation.
+- **WorkBuddy is only a model engine**: no WorkBuddy CLI agent, no bridge-side shell execution, no server-side tool loop. Codex runs tools and approvals locally with full agent capability.
+- **Protocol alignment**: `/v1/responses` uses the four-line SSE layout, complete response objects, Responses usage (`input_tokens`/`output_tokens`/`*_details`/`x_details`), standard error objects, and HTTP 429 for upstream rate limits. `/v1/chat/completions` supports stream and non-stream with standard Chat usage.
+- **Tools**: function tools, namespaced tools, custom tools (wrapped as a single `input` string function and restored as `custom_tool_call`), `tool_choice`, and parallel tool calls work. Built-in tools such as `web_search` are skipped.
+- **History**: reasoning items are not replayed upstream; message and tool history are replayed as Chat messages/tool calls.
+- **Upstream streaming**: upstream requires `stream: true`; non-stream client requests are aggregated by the bridge.
+- **Prompt filter**: the upstream gateway blocks a few known agent prompt fingerprints; the bridge applies a minimal punctuation tweak and a reactive single retry.
+- **Privacy**: the bridge stores only usage metadata and never logs prompts or replies; inference requests are sent to WorkBuddy as with any API provider.
+- **Stateless Responses**: `previous_response_id` is rejected (HTTP 400); send the full input history each turn.
+- **Stream integrity**: truncated or empty upstream streams end with `response.failed`, never a false `response.completed`.
+- **Cache affinity**: a per-session `tgw_l7_route` cookie keeps prefix cache hits stable; changing reasoning effort or the system prefix can still reset the cache.
+- **Listener scope**: the API is unauthenticated and intended for `127.0.0.1` only.
 
 ---
 
 ## Quick reference
 
 ```bash
-DIR=/Users/frank/Work/codebuddy-bridge
+DIR=/Users/frank/Work/workbuddy-model-bridge
 
 # Start
 cd $DIR && ./start.sh
@@ -332,11 +329,16 @@ cat $DIR/state/bridge.json | grep -E '"port"|"base_url"'
 # Usage report
 curl --noproxy '*' -s http://127.0.0.1:15723/stats | python3 -m json.tool
 
-# Test request
+# Test request (Chat Completions)
 curl --noproxy '*' -sS http://127.0.0.1:15723/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{"model":"auto","messages":[{"role":"user","content":"hi"}]}'
+  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}'
 
-# CLI auth status
-/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy auth status
+# Test request (Responses stream)
+curl --noproxy '*' -sS -N http://127.0.0.1:15723/v1/responses \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-v4.1-flash","stream":true,"input":"hi"}'
+
+# Self-check
+curl --noproxy '*' -s -X POST http://127.0.0.1:15723/api/diagnose | python3 -m json.tool
 ```

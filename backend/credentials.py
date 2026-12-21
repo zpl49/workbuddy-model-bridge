@@ -1,6 +1,6 @@
 """API key storage and masking.
 
-Priority: environment variable CODEBUDDY_API_KEY, then state/api-key.txt.
+Priority: environment variable WORKBUDDY_API_KEY, then state/api-key.txt.
 """
 import os
 from typing import Optional
@@ -10,7 +10,7 @@ from .config import KEY_FILE
 
 def load_api_key() -> tuple[Optional[str], str]:
     """Return (key, source)."""
-    env_key = os.environ.get("CODEBUDDY_API_KEY", "").strip()
+    env_key = os.environ.get("WORKBUDDY_API_KEY", "").strip()
     if env_key:
         return env_key, "env"
     if KEY_FILE.exists():

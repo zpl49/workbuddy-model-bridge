@@ -6,12 +6,12 @@
 <meta http-equiv="Cache-Control" content="no-store, no-cache, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
-<title>CodeBuddy Bridge</title>
+<title>WorkBuddy Model Bridge</title>
 <link rel="stylesheet" href="/style.css?v=__GUI_BUILD__">
 </head>
 <body>
 <header>
-  <h1>CodeBuddy Bridge</h1>
+  <h1>WorkBuddy Model Bridge</h1>
   <span class="badge" id="status">…</span>
   <span class="badge" id="port">—</span>
   <span class="spacer"></span>
@@ -27,9 +27,9 @@
     <label>Responses</label><div class="val"><span id="ep_resp">—</span><button class="copy" onclick="copyField('ep_resp')">复制</button></div>
     <label>API Key</label><div class="val"><span>local-bridge</span><button class="copy" onclick="copyRaw('local-bridge')">复制</button></div>
     <label>协议</label><div class="val"><span>responses / chat_completions</span></div>
-    <label>CLI</label><div class="val"><span id="cli">—</span></div>
+    <label>上游</label><div class="val"><span id="upstream_url">—</span><span class="muted">· 仅作算力源</span></div>
   </div>
-  <p class="tip">端口漂移时自动更新</p>
+  <p class="tip">端口漂移时自动更新 · 仅记录用量，不保存对话内容</p>
 </section>
 
 <section class="card">
@@ -44,19 +44,10 @@
 </section>
 
 <section class="card">
-  <h2>隐私防护</h2>
-  <div class="bar">
-    <button id="privbtn" class="primary" onclick="togglePrivacy()">…</button>
-    <span class="muted" id="privmsg"></span>
-  </div>
-  <p class="tip">拦截本桥接 CLI 的对话遥测上传，仅保留消耗；不覆盖 WorkBuddy 桌面端</p>
-</section>
-
-<section class="card">
   <h2>自检</h2>
   <div class="bar"><button class="primary" onclick="runDiag()">测试</button><span class="muted" id="diagmsg"></span></div>
   <div id="diagbox"></div>
-  <p class="tip">CLI → 凭证 → 模型源 → 实际调用</p>
+  <p class="tip">凭证 → 模型源 → 上游调用</p>
 </section>
 
 <section class="card">
@@ -69,10 +60,10 @@
   </div>
   <p class="tip" id="srcnote">…</p>
   <table>
-    <thead><tr><th style="width:22%">显示名</th><th style="width:26%">模型 ID</th><th style="width:24%">CLI --model</th><th style="width:16%">上下文</th><th></th></tr></thead>
+    <thead><tr><th style="width:22%">显示名</th><th style="width:26%">模型 ID</th><th style="width:24%">上游模型</th><th style="width:16%">上下文</th><th></th></tr></thead>
     <tbody id="modelsbody"></tbody>
   </table>
-  <div class="bar" style="margin-top:14px"><button class="primary" onclick="saveModels()">保存</button><span class="muted" id="msg"></span></div>
+  <div class="bar" style="margin-top:14px"><button class="primary" onclick="saveModels()">保存</button><button onclick="addRow()">新增</button><span class="muted" id="msg"></span></div>
 </section>
 
 <section class="card" id="usage">
@@ -90,7 +81,7 @@
       <thead><tr>
         <th>模型</th><th class="num">请求</th><th class="num">失败</th>
         <th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th>
-        <th class="num">命中率</th><th class="num">Credits</th><th class="num">成本</th><th class="num">均延迟</th>
+        <th class="num">命中率</th><th class="num">Credits</th><th class="num">均首字</th><th class="num">均延迟</th>
       </tr></thead>
       <tbody id="modelstats"><tr><td colspan="10" class="empty">暂无数据</td></tr></tbody>
     </table>
@@ -110,10 +101,10 @@
     <table class="usage-table log-table">
       <thead><tr>
         <th>时间</th><th>模型</th><th>接口</th><th>状态</th>
-        <th class="num">延迟</th><th class="num">输入</th><th class="num">输出</th>
+        <th class="num">延迟</th><th class="num">首字</th><th class="num">输入</th><th class="num">输出</th>
         <th class="num">缓存</th><th class="num">Credits</th><th></th>
       </tr></thead>
-      <tbody id="logbody"><tr><td colspan="10" class="empty">暂无日志</td></tr></tbody>
+      <tbody id="logbody"><tr><td colspan="11" class="empty">暂无日志</td></tr></tbody>
     </table>
   </div>
   <p class="tip" id="lognote"></p>

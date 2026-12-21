@@ -38,3 +38,6 @@ Desktop.ini
 # Local secrets / environment overrides
 .env
 .env.*
+
+# Local artifacts
+/generated-images/
