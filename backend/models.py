@@ -16,7 +16,7 @@ def load_models(path: Optional[Path] = None) -> list[dict]:
     p = Path(path) if path else MODELS_FILE
     if p.exists():
         try:
-            data = json.loads(p.read_text())
+            data = json.loads(p.read_text(encoding="utf-8"))
             return data.get("models", data) if isinstance(data, dict) else data
         except Exception as exc:
             log(f"models file load failed: {exc}", "WARN")
@@ -26,7 +26,7 @@ def load_models(path: Optional[Path] = None) -> list[dict]:
 def save_models(models: list[dict], path: Optional[Path] = None) -> None:
     p = Path(path) if path else MODELS_FILE
     tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"models": models}, ensure_ascii=False, indent=2))
+    tmp.write_text(json.dumps({"models": models}, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(p)
 
 
@@ -51,7 +51,7 @@ def upstream_models() -> list[dict]:
     path = product_config_path()
     if path:
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8"))
             out = []
             for m in data.get("models", []):
                 mid = m.get("id")

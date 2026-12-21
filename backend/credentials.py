@@ -15,7 +15,7 @@ def load_api_key() -> tuple[Optional[str], str]:
         return env_key, "env"
     if KEY_FILE.exists():
         try:
-            key = KEY_FILE.read_text().strip()
+            key = KEY_FILE.read_text(encoding="utf-8").strip()
             if key:
                 return key, "state/api-key.txt"
         except OSError:
@@ -32,7 +32,7 @@ def mask_key(key: str) -> str:
 
 def save_api_key(key: str) -> str:
     KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    KEY_FILE.write_text(key.strip())
+    KEY_FILE.write_text(key.strip(), encoding="utf-8")
     try:
         os.chmod(KEY_FILE, 0o600)
     except OSError:

@@ -8,7 +8,7 @@ import sys
 from .config import UPSTREAM_URL
 from .registry import write_registry
 from .server import Bridge
-from .util import log
+from .util import log, set_log_file
 
 
 def parse_args():
@@ -20,6 +20,7 @@ def parse_args():
     parser.add_argument("--models-file", default=None)
     parser.add_argument("--registry-interval", type=int, default=10)
     parser.add_argument("--no-browser", action="store_true", help="do not open the GUI")
+    parser.add_argument("--log-file", default=None, help="also append log lines to this UTF-8 file")
     return parser.parse_args()
 
 
@@ -39,6 +40,12 @@ async def _open_browser(url: str) -> None:
 
 async def main() -> None:
     args = parse_args()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+    set_log_file(args.log_file)
     bridge = Bridge(args)
 
     server = None

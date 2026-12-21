@@ -75,7 +75,7 @@ class Stats:
     def _load(self) -> None:
         try:
             if self.path.exists():
-                data = json.loads(self.path.read_text())
+                data = json.loads(self.path.read_text(encoding="utf-8"))
                 self.total = data.get("total", 0)
                 self.failed = data.get("failed", 0)
                 for row in data.get("recent", [])[-self.recent.maxlen:]:
@@ -91,7 +91,7 @@ class Stats:
                 "total": self.total,
                 "failed": self.failed,
                 "recent": [asdict(r) for r in self.recent],
-            }, ensure_ascii=False, indent=2))
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.path)
         except Exception as exc:
             log(f"stats save failed: {exc}", "WARN")

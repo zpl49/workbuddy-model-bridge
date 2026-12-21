@@ -712,6 +712,7 @@ class TestStreamIntegrity(unittest.TestCase):
         self.assertEqual(body["error"]["code"], "unsupported_parameter")
 
 
+@unittest.skipIf(os.name == "nt", "bootstrap.sh is POSIX-only; needs /bin/sh")
 class TestPythonBootstrap(unittest.TestCase):
     def _fake_python(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -771,6 +772,28 @@ class TestPythonBootstrap(unittest.TestCase):
 class TestWorkBuddyDiscovery(unittest.TestCase):
     def test_product_json_candidates_non_empty(self):
         self.assertTrue(len(config.product_json_candidates()) > 0)
+
+    def test_versioned_install_dir_prefers_newest_version(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "WorkBuddy"
+            for ver in ("5.9.0", "5.13.2", "5.12.3"):
+                p = root / "versions" / ver / "resources/app.asar.unpacked/cli/product.json"
+                p.parent.mkdir(parents=True)
+                p.write_text('{"models": []}')
+            flat = root / "resources/app.asar.unpacked/cli/product.json"
+            flat.parent.mkdir(parents=True)
+            flat.write_text('{"models": []}')
+            found = [p for p in config.product_json_from_install_dir(root) if p.exists()]
+            self.assertEqual(found[0], root / "versions/5.13.2/resources/app.asar.unpacked/cli/product.json")
+            self.assertEqual(found[-1], flat)
+
+    def test_models_file_roundtrip_is_utf8(self):
+        from backend import models
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "models.json"
+            models.save_models([{"id": "glm-5.3", "name": "智谱 GLM-5.3"}], p)
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8"))["models"][0]["name"], "智谱 GLM-5.3")
+            self.assertEqual(models.load_models(p)[0]["name"], "智谱 GLM-5.3")
 
     def test_product_json_env_override(self):
         from backend import models

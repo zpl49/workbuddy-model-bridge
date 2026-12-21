@@ -86,8 +86,13 @@ echo   stop: Ctrl-C
 echo ------------------------------------------------------------
 echo.
 
-REM PowerShell Tee-Object mirrors output to console and log file
-powershell -NoProfile -Command "& '%PYEXE%' -u '%DIR%bridge.py' --port %WORKBUDDY_BRIDGE_PORT% --timeout %WORKBUDDY_BRIDGE_TIMEOUT% --retries %WORKBUDDY_BRIDGE_RETRIES% --models-file '%DIR%models.json' 2>&1 | Tee-Object -FilePath '%LOG%' -Append"
+REM UTF-8 everywhere: console, piped stdout/stderr and state files.
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
+
+REM Python mirrors its log to %LOG% as UTF-8; avoids PowerShell Tee-Object
+REM (UTF-16LE output + NativeCommandError noise on stderr).
+"%PYEXE%" -u "%DIR%bridge.py" --port %WORKBUDDY_BRIDGE_PORT% --timeout %WORKBUDDY_BRIDGE_TIMEOUT% --retries %WORKBUDDY_BRIDGE_RETRIES% --models-file "%DIR%models.json" --log-file "%LOG%"
 
 echo.
 echo ------------------------------------------------------------
