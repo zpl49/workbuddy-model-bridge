@@ -18,10 +18,11 @@ IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 
 # Bump when frontend assets change; used as a cache-busting key.
-GUI_BUILD = "20261221c"
+GUI_BUILD = "20261222b"
 
 REGISTRY_FILE = Path(os.environ.get("WORKBUDDY_BRIDGE_REGISTRY", str(STATE_DIR / "bridge.json")))
 STATS_FILE = Path(os.environ.get("WORKBUDDY_BRIDGE_STATE", str(STATE_DIR / "stats.json")))
+QUOTA_FILE = Path(os.environ.get("WORKBUDDY_BRIDGE_QUOTA_STATE", str(STATE_DIR / "quota-samples.jsonl")))
 KEY_FILE = STATE_DIR / "api-key.txt"
 MODELS_FILE = PROJECT_ROOT / "models.json"
 
@@ -31,6 +32,40 @@ EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultracode")
 # Direct WorkBuddy model API (OpenAI Chat Completions, streaming required).
 UPSTREAM_URL = os.environ.get(
     "WORKBUDDY_UPSTREAM_URL", "https://www.workbuddy.cn/v2/chat/completions")
+
+# Account credit balance endpoint (same API Key as the model endpoint). Returns
+# the credits consumed in the current billing cycle plus the cycle limit.
+QUOTA_URL = os.environ.get(
+    "WORKBUDDY_QUOTA_URL",
+    "https://www.workbuddy.cn/v2/billing/meter/get-enterprise-user-usage")
+
+# Quota polling cadence: idle follows the GUI refresh (5s); while a bridge
+# request is in flight or just finished the poller speeds up to 1s so the
+# recorded deduction timestamp is accurate to about a second.
+QUOTA_POLL_S = 5.0
+QUOTA_FAST_POLL_S = 1.0
+QUOTA_FAST_WINDOW_S = 20.0
+
+# Per-request usage history from the workbuddy.cn account usage page API.
+# The live endpoint above only returns current-cycle totals; the usage page
+# exposes every request with its credit cost and timestamp, authenticated by
+# the web session cookies (session + session_2).
+QUOTA_HISTORY_FILE = Path(os.environ.get(
+    "WORKBUDDY_BRIDGE_QUOTA_HISTORY", str(STATE_DIR / "quota-history.jsonl")))
+QUOTA_AUTH_FILE = Path(os.environ.get(
+    "WORKBUDDY_BRIDGE_QUOTA_AUTH", str(STATE_DIR / "quota-auth.json")))
+QUOTA_HISTORY_URL = os.environ.get(
+    "WORKBUDDY_QUOTA_HISTORY_URL",
+    "https://www.workbuddy.cn/billing/meter/get-user-request-usage")
+# Earliest date the usage page allows selecting; backfill starts here.
+QUOTA_HISTORY_EARLIEST = os.environ.get("WORKBUDDY_QUOTA_EARLIEST", "2025-12-01")
+# Incremental sync picks up late-listed rows with this much overlap.
+QUOTA_HISTORY_SYNC_S = 60.0
+QUOTA_HISTORY_FULL_S = 6 * 3600.0
+QUOTA_HISTORY_OVERLAP_S = 24 * 3600.0
+# On macOS, import the web session cookie from the local Chrome profile so
+# history keeps working without manual copy/paste (set to 0 to disable).
+QUOTA_CHROME_IMPORT = os.environ.get("WORKBUDDY_QUOTA_CHROME_IMPORT", "1") != "0"
 
 # Fallback used only when models.json is missing.
 DEFAULT_MODELS = [

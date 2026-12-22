@@ -261,6 +261,20 @@ def main() -> int:
         ks = parse_json(raw) or {}
         report.check("fresh key-status not configured", st == 200 and ks.get("configured") is False)
 
+        st, raw, _ = http(opener, "GET", base + "/api/quota?range=1h")
+        qs = parse_json(raw) or {}
+        report.check("quota snapshot without key is degraded, not broken",
+                     st == 200 and qs.get("error_kind") == "no_key"
+                     and isinstance(qs.get("history"), dict)
+                     and qs.get("window_end", 0) > qs.get("window_start", 0),
+                     f"status={st} kind={qs.get('error_kind')} err={str(qs.get('error'))[:80]}")
+        qh0 = qs.get("history") or {}
+        report.check("quota x axis spans the whole selected range",
+                     st == 200 and abs((qs.get("window_end", 0) - qs.get("window_start", 0)) - 3600) < 1,
+                     f"span={qs.get('window_end', 0) - qs.get('window_start', 0)}")
+        st, raw, _ = http(opener, "GET", base + "/api/quota?range=bogus")
+        report.check("quota snapshot rejects unknown range", st == 400)
+
         # A streaming request without a key fails as a proper 401 JSON error.
         st, raw, ct = http(opener, "POST", base + "/v1/responses", {
             "model": (cfg.get("models") or [{"id": "auto"}])[0]["id"],
@@ -322,6 +336,31 @@ def main() -> int:
                          not any("CLI" in c.get("name", "") or "Node" in c.get("name", "")
                                  for c in diag.get("checks", [])),
                          str([c.get("name") for c in diag.get("checks", [])]))
+
+            st, raw, _ = http(opener, "POST", base + "/api/quota/refresh", timeout=60)
+            qs = parse_json(raw) or {}
+            used, limit, remaining = qs.get("used"), qs.get("limit"), qs.get("remaining")
+            qh = qs.get("history") or {}
+            report.check("quota refresh reads live account balance",
+                         st == 200 and qs.get("ok") is True and isinstance(limit, (int, float))
+                         and limit > 0 and isinstance(used, (int, float))
+                         and abs((limit - used) - (remaining or 0)) < 0.01
+                         and len(qh.get("points") or []) >= 1,
+                         f"used={used} limit={limit} remaining={remaining} mode={qh.get('mode')}")
+            report.check("quota balance y axis starts at 0 up to historical max",
+                         (qh.get("base") or {}).get("b") is not None
+                         and qh.get("y_max") is not None and qh.get("y_max") >= 0)
+            report.check("quota refresh persists ledger sample",
+                         (fresh / "state" / "quota-samples.jsonl").exists())
+            st, raw, _ = http(opener, "GET", base + "/api/quota?range=cycle")
+            qc = parse_json(raw) or {}
+            qch = qc.get("history") or {}
+            report.check("quota cycle snapshot spans cycle start to now",
+                         st == 200 and qc.get("range") == "cycle"
+                         and len(qch.get("points") or []) >= 1
+                         and qch.get("x1") == qc.get("window_end")
+                         and (qc.get("cycle") or {}).get("start_ts") is not None
+                         and abs(qch.get("x0", 0) - (qc.get("cycle") or {}).get("start_ts", -1)) < 1)
 
             model_id = (cfg.get("models") or [{"id": "auto"}])[0]["id"]
             # Streaming Responses (plain text)

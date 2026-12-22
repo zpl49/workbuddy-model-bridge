@@ -350,7 +350,21 @@ def responses_to_chat(body: dict, model: str) -> tuple[dict, dict]:
                     text = _join_texts([p.get("text", "") for p in text
                                         if p.get("type") == "text"])
                 if text:
-                    system_parts.append(str(text))
+                    if not messages and not pending_images:
+                        # Leading developer/system messages are stable; merge
+                        # them into the single top system prompt.
+                        system_parts.append(str(text))
+                    else:
+                        # Mid-conversation developer/system notes (Codex injects
+                        # dynamic <command_sessions> state this way) must stay in
+                        # place. Hoisting them to the top changes the very first
+                        # message every time they change and invalidates the
+                        # whole prefix cache. Upstream accepts role=system here
+                        # and rejects role=developer (code 11128).
+                        if messages and messages[-1].get("role") == "assistant":
+                            messages[-1]["_sealed"] = True
+                        messages.append({"role": "system",
+                                         "content": str(text)})
                 return
             content = _convert_content(item.get("content"))
             if role == "assistant" and not content:

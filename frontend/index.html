@@ -19,6 +19,60 @@
 </header>
 <div class="wrap">
 
+<section class="card quota-card" id="quota">
+  <div class="sec-head quota-head">
+    <h2>账户额度</h2>
+    <span class="badge" id="qstatus">连接中…</span>
+    <span class="muted" id="qmeta">—</span>
+    <span class="spacer"></span>
+    <div class="seg" id="qview">
+      <button data-view="balance" class="on" onclick="setQuotaView('balance')">余额</button>
+      <button data-view="delta" onclick="setQuotaView('delta')">单次扣减</button>
+      <button data-view="rate" onclick="setQuotaView('rate')">消耗速率</button>
+    </div>
+    <select id="qrange" onchange="loadQuota()">
+      <option value="1h">近 1 小时</option>
+      <option value="6h">近 6 小时</option>
+      <option value="24h" selected>近 24 小时</option>
+      <option value="7d">近 7 天</option>
+      <option value="30d">近 30 天</option>
+      <option value="cycle">本计费周期</option>
+      <option value="all">全部记录</option>
+    </select>
+    <button id="qrefresh" onclick="refreshQuota()">立即刷新</button>
+  </div>
+  <div class="stat" id="qtiles">
+    <div class="tile"><span>加载中…</span></div>
+  </div>
+  <div class="qchart-wrap">
+    <div id="qchart" class="qchart"><div class="qempty">等待额度数据…</div></div>
+    <div id="qtip" class="qtip" hidden></div>
+  </div>
+  <div class="quota-foot">
+    <span class="tip" id="qnote">实时读取账号用量（workbuddy.cn）· 自动刷新 5s</span>
+    <span class="spacer"></span>
+    <button id="qsync" onclick="syncQuotaHistory()">同步历史</button>
+    <button id="qauthbtn" onclick="openQuotaAuth()">后台登录态</button>
+  </div>
+</section>
+
+<dialog id="qauthdlg" class="qauth-dlg">
+  <h3>后台历史登录态</h3>
+  <p class="tip">逐笔用量明细来自 workbuddy.cn 账户用量接口，需要网页登录态。在 Chrome 打开
+    <code>https://www.workbuddy.cn/profile/usage</code> 并登录后可点「从 Chrome 读取」；
+    或从开发者工具任一 <code>/billing/</code> 请求的请求头复制完整 Cookie（必须同时包含
+    <code>session</code> 与 <code>session_2</code>）粘贴到下方。Cookie 仅保存在本机
+    <code>state/quota-auth.json</code>（权限 600），只发送给 workbuddy.cn，不写日志。</p>
+  <textarea id="qauthcookie" rows="4" spellcheck="false" placeholder="session=...; session_2=..."></textarea>
+  <div class="bar" style="margin:10px 0 0">
+    <button class="primary" id="qauthsave" onclick="saveQuotaAuth()">保存并同步</button>
+    <button id="qauthchrome" onclick="importQuotaAuthChrome()">从 Chrome 读取</button>
+    <button onclick="closeQuotaAuth()">取消</button>
+    <span class="spacer"></span>
+    <span class="tip" id="qauthmsg"></span>
+  </div>
+</dialog>
+
 <section class="card">
   <h2>接入信息</h2>
   <div class="grid">

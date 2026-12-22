@@ -11,8 +11,9 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import parse_qs
 
-from . import streaming, translate, upstream
+from . import quota, quota_history, streaming, translate, upstream
 from .config import EFFORTS, FRONTEND_DIR, GUI_BUILD, MODELS_FILE, UPSTREAM_URL
 from .credentials import delete_api_key, load_api_key, mask_key, save_api_key
 from .diagnose import run_diagnose
@@ -30,6 +31,8 @@ class Bridge:
         self.args = args
         self.started_at = int(time.time())
         self.stats = Stats()
+        self.quota_history = quota_history.UsageHistory()
+        self.quota = quota.QuotaTracker(history=self.quota_history)
         self.models_file = Path(args.models_file) if args.models_file else MODELS_FILE
         self.models = load_models(self.models_file)
         self.port = args.port
@@ -158,6 +161,7 @@ class Bridge:
 
     async def route(self, method: str, path: str, body: dict, headers: dict) -> tuple[int, Any, str]:
         p = path.split("?", 1)[0]
+        query = parse_qs(path.split("?", 1)[1]) if "?" in path else {}
 
         if method == "GET" and p == "/health":
             key, _ = load_api_key()
@@ -175,6 +179,66 @@ class Bridge:
 
         if method == "GET" and p == "/stats":
             return 200, self.stats.summary(), "application/json"
+
+        if method == "GET" and p == "/api/quota":
+            range_key = (query.get("range") or [quota.DEFAULT_RANGE])[0]
+            try:
+                return 200, self.quota.snapshot(range_key), "application/json"
+            except ValueError as exc:
+                return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
+
+        if method == "POST" and p == "/api/quota/refresh":
+            range_key = (query.get("range") or [quota.DEFAULT_RANGE])[0]
+            await asyncio.to_thread(self.quota.poll_once)
+            self.quota_history.kick()
+            try:
+                return 200, self.quota.snapshot(range_key), "application/json"
+            except ValueError as exc:
+                return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
+
+        if method == "GET" and p == "/api/quota/history":
+            return 200, self.quota_history.status(), "application/json"
+
+        if method == "POST" and p == "/api/quota/history/sync":
+            range_key = (query.get("range") or [quota.DEFAULT_RANGE])[0]
+            full = (query.get("full") or ["0"])[0] in ("1", "true", "yes")
+            try:
+                await asyncio.to_thread(self.quota.sync_history, full)
+            except ValueError as exc:
+                return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
+            try:
+                return 200, self.quota.snapshot(range_key), "application/json"
+            except ValueError as exc:
+                return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
+
+        if method == "POST" and p == "/api/quota/auth":
+            range_key = (query.get("range") or [quota.DEFAULT_RANGE])[0]
+            cookie = body.get("cookie") if isinstance(body, dict) else None
+            if not isinstance(cookie, str) or not cookie.strip():
+                return 400, api_error("cookie is required", "invalid_request_error", "quota_auth"), "application/json"
+            try:
+                await asyncio.to_thread(self.quota_history.set_cookie_and_sync, cookie, "manual")
+            except ValueError as exc:
+                return 400, api_error(str(exc), "invalid_request_error", "quota_auth"), "application/json"
+            except Exception as exc:
+                return 502, api_error(str(exc)[:300], "api_error", "quota_history_sync"), "application/json"
+            try:
+                return 200, self.quota.snapshot(range_key), "application/json"
+            except ValueError as exc:
+                return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
+
+        if method == "POST" and p == "/api/quota/auth/import-chrome":
+            range_key = (query.get("range") or [quota.DEFAULT_RANGE])[0]
+            try:
+                await asyncio.to_thread(self.quota_history.import_chrome_and_sync)
+            except ValueError as exc:
+                return 400, api_error(str(exc), "invalid_request_error", "quota_auth"), "application/json"
+            except Exception as exc:
+                return 502, api_error(str(exc)[:300], "api_error", "quota_history_sync"), "application/json"
+            try:
+                return 200, self.quota.snapshot(range_key), "application/json"
+            except ValueError as exc:
+                return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
 
         if method in ("GET", "HEAD") and p in ("/", "/gui", "/index.html"):
             html = self._asset("index.html")
@@ -349,6 +413,8 @@ class Bridge:
             rec.status = "error"
             rec.error = "client disconnected"
         self.stats.add(rec)
+        if rec.credits or rec.status != "ok":
+            self.quota.kick()
         usage = rec.usage
         log(f"{rec.request_id} {rec.endpoint} model={rec.model}→{rec.real_model} "
             f"effort={rec.effort} in={usage['input_tokens']} "
@@ -402,6 +468,7 @@ class Bridge:
 
         if stream_flag:
             info: dict = {}
+            self.quota.kick()
             return 200, lambda: self._chat_stream(rec, stream, body, real, info, t0), "text/event-stream"
 
         try:
@@ -469,6 +536,7 @@ class Bridge:
 
         if stream_flag:
             info: dict = {}
+            self.quota.kick()
             log(f"stream request id={req_id} model={requested}→{real} include={body.get('include')}")
             return 200, lambda: self._responses_stream(
                 rec, stream, body, real, registry, info, t0), "text/event-stream"

@@ -362,9 +362,585 @@ async function runDiag() {
   }
 }
 
+/* ===================== 账户额度卡片 ===================== */
+let QUOTA = null;
+let QUOTA_VIEW = 'balance';
+let QUOTA_CHART = null;
+
+const Q_TZOFF = -new Date().getTimezoneOffset() * 60; // seconds east of UTC
+const Q_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600,
+  7200, 10800, 21600, 43200, 86400, 172800, 604800, 1209600, 2592000];
+const Q_WIN_LABEL = { 300: '5 分钟', 900: '15 分钟', 3600: '1 小时', 21600: '6 小时', 43200: '12 小时' };
+const Q_BURN_LABEL = { '15m': '15 分钟', '1h': '1 小时', '6h': '6 小时', '24h': '24 小时' };
+const Q_BURN_SEC = { '15m': 900, '1h': 3600, '6h': 21600, '24h': 86400 };
+
+function fmtQ(n, d) {
+  n = Number(n);
+  if (!isFinite(n)) return '—';
+  if (d == null) d = 2;
+  return n.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: d });
+}
+function qPad(n, w) { n = String(n); while (n.length < w) n = '0' + n; return n; }
+function qFmtFull(t) {
+  const d = new Date(t * 1000);
+  return d.getFullYear() + '-' + qPad(d.getMonth() + 1, 2) + '-' + qPad(d.getDate(), 2)
+    + ' ' + qPad(d.getHours(), 2) + ':' + qPad(d.getMinutes(), 2) + ':' + qPad(d.getSeconds(), 2);
+}
+function qFmtMDHM(t) {
+  const d = new Date(t * 1000);
+  return qPad(d.getMonth() + 1, 2) + '-' + qPad(d.getDate(), 2) + ' '
+    + qPad(d.getHours(), 2) + ':' + qPad(d.getMinutes(), 2);
+}
+function qFmtTime(t, span) {
+  const d = new Date(t * 1000);
+  const hm = qPad(d.getHours(), 2) + ':' + qPad(d.getMinutes(), 2);
+  if (span <= 900) return hm + ':' + qPad(d.getSeconds(), 2);
+  if (span <= 3 * 86400) return qPad(d.getMonth() + 1, 2) + '-' + qPad(d.getDate(), 2) + ' ' + hm;
+  if (span <= 300 * 86400) return qPad(d.getMonth() + 1, 2) + '-' + qPad(d.getDate(), 2);
+  return d.getFullYear() + '-' + qPad(d.getMonth() + 1, 2) + '-' + qPad(d.getDate(), 2);
+}
+function qNiceTicks(min, max, count) {
+  if (!(isFinite(min) && isFinite(max))) return { min: 0, max: 1, ticks: [0, 1], step: 1 };
+  if (max - min < 1e-9) {
+    const pad = Math.abs(max) > 0 ? Math.abs(max) * 0.05 : 1;
+    min -= pad; max += pad;
+  }
+  const raw = (max - min) / Math.max(1, count);
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const f = raw / p;
+  const nf = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
+  const step = nf * p;
+  const lo = Math.floor(min / step + 1e-9) * step;
+  const hi = Math.ceil(max / step - 1e-9) * step;
+  const ticks = [];
+  for (let k = 0; k < 40; k++) {
+    const v = lo + k * step;
+    if (v > hi + step * 1e-6) break;
+    ticks.push(Math.round(v / step) * step);
+  }
+  return { min: lo, max: hi, ticks, step };
+}
+// Balance axis: origin is always 0 and the top tick is the historical max.
+function qBalanceTicks(max) {
+  if (!(max > 0)) max = 1;
+  const raw = max / 4;
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const f = raw / p;
+  const nf = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
+  const step = nf * p;
+  const ticks = [];
+  for (let v = 0; v < max - step * 0.35; v += step) ticks.push(Math.round(v / step) * step);
+  ticks.push(max);
+  if (ticks.length >= 3 && max - ticks[ticks.length - 2] < step * 0.35) ticks.splice(ticks.length - 2, 1);
+  return { ticks, step };
+}
+function qAxisNum(v, step) {
+  let d = 0;
+  if (step < 1) d = (step * 10) % 1 < 1e-9 ? 1 : 2;
+  else if (Math.abs(v - Math.round(v)) > 1e-6) d = 2;
+  return Number(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: Math.max(d, 2) });
+}
+// X ticks always cover the full [x0, x1] filter span, both ends labelled.
+function qTimeAxis(x0, x1, pw) {
+  const span = Math.max(1e-3, x1 - x0);
+  const target = Math.max(3, Math.min(8, Math.floor(pw / 115) + 1));
+  let step = Q_STEPS[Q_STEPS.length - 1];
+  for (const s of Q_STEPS) { if (span / s <= target) { step = s; break; } }
+  const out = [{ t: x0, x: 0, label: qFmtTime(x0, span), anchor: 'start' }];
+  const minGap = 64, edge = 46;
+  let lastX = edge;
+  const k0 = Math.ceil((x0 + Q_TZOFF) / step);
+  for (let k = k0; k < k0 + 120; k++) {
+    const t = k * step - Q_TZOFF;
+    if (t <= x0 + span * 0.06 || t >= x1 - span * 0.06) continue;
+    const x = (t - x0) / span * pw;
+    if (x - lastX < minGap) continue;
+    if (pw - x < edge + minGap * 0.2) break;
+    out.push({ t, x, label: qFmtTime(t, span), anchor: 'middle' });
+    lastX = x;
+  }
+  out.push({ t: x1, x: pw, label: qFmtTime(x1, span), anchor: 'end' });
+  return out;
+}
+function qDur(sec) {
+  if (sec >= 86400) return (sec / 86400).toFixed(1) + ' 天';
+  if (sec >= 3600) return (sec / 3600).toFixed(1) + ' 小时';
+  return Math.max(1, Math.round(sec / 60)) + ' 分钟';
+}
+
+function renderQuotaTiles(d) {
+  const tiles = [];
+  const hasData = d.limit != null && d.used != null;
+  if (d.unlimited) {
+    tiles.push(tile('已用额度', hasData ? fmtQ(d.used) : '—', '额度不限'));
+  } else if (hasData) {
+    tiles.push(tile('当前余额', fmtQ(d.remaining),
+      '额度 ' + fmtQ(d.limit, 0) + ' · 已用 ' + fmtQ(d.used)
+      + (d.used_pct != null ? '（' + d.used_pct.toFixed(1) + '%）' : '')));
+  } else {
+    tiles.push(tile('当前余额', '—', '等待首次采样'));
+  }
+
+  const cyc = d.cycle || {};
+  const cs = String(cyc.start || '').slice(0, 10);
+  const ce = String(cyc.end || '').slice(0, 10);
+  let sub2 = cs && ce ? cs.slice(5) + ' → ' + ce.slice(5) : '等待周期信息';
+  if (d.cycle_pace_per_hour != null) sub2 += ' · 周期均值 ' + fmtQ(d.cycle_pace_per_hour, 1) + ' / 时';
+  tiles.push(tile('本周期已用', hasData ? fmtQ(d.used) : '—', sub2));
+
+  const b = d.burn || {};
+  const fullWin = (k) => !!(b[k] && b[k].span_s >= Q_BURN_SEC[k] * 0.8);
+  const positive = (k) => !!(b[k] && b[k].per_hour > 0);
+  const pickKey = ['1h', '15m', '6h', '24h'].find((k) => fullWin(k) && positive(k))
+    || ['1h', '15m', '6h', '24h'].find((k) => positive(k)) || null;
+  const pick = pickKey ? b[pickKey] : null;
+  const parts = [];
+  if (pick && !fullWin(pickKey)) parts.push('仅覆盖 ' + Math.round(pick.span_s) + 's，窗口累积中');
+  for (const k of ['15m', '1h', '6h', '24h']) {
+    if (k === pickKey || !fullWin(k) || !b[k]) continue;
+    if (k === '24h' && pickKey) continue;
+    parts.push('近 ' + Q_BURN_LABEL[k] + ' ' + fmtQ(b[k].per_hour, 1));
+  }
+  let speedVal = '—', speedSub = '';
+  if (pick) {
+    speedVal = fmtQ(pick.per_hour, 1) + ' / 时';
+    speedSub = parts.join(' · ') || '按近 ' + Q_BURN_LABEL[pickKey] + '扣减记录';
+  } else if (b['1h'] && b['1h'].per_hour === 0) {
+    speedSub = '近 1 小时无消耗';
+  } else if (d.cycle_pace_per_hour != null) {
+    speedSub = '周期均值 ' + fmtQ(d.cycle_pace_per_hour, 1) + ' / 时';
+  } else {
+    speedSub = '数据不足';
+  }
+  tiles.push(tile('消耗速度', speedVal, speedSub));
+
+  if (d.eta_s != null) {
+    const basis = d.eta_basis && Q_BURN_SEC[d.eta_basis]
+      ? ((d.eta_span_s || 0) >= Q_BURN_SEC[d.eta_basis] * 0.8
+        ? '按近 ' + Q_BURN_LABEL[d.eta_basis] + '速度'
+        : '按近 ' + Math.round(d.eta_span_s || 0) + 's 记录外推')
+      : '';
+    const resetLbl = cyc.reset_at ? String(cyc.reset_at).slice(5, 16) : (cyc.reset_ts ? qFmtMDHM(cyc.reset_ts) : '');
+    if (d.eta_s <= 0) {
+      tiles.push(tile('预计耗尽', '已用尽', '余额 ' + fmtQ(d.remaining)));
+    } else if (d.eta_crosses_cycle) {
+      tiles.push(tile('预计耗尽', '本周期不会耗尽',
+        '余额 ' + fmtQ(d.remaining) + (basis ? ' · ' + basis : '') + (resetLbl ? ' · ' + resetLbl + ' 重置' : '')));
+    } else {
+      tiles.push(tile('预计耗尽', qDur(d.eta_s),
+        '余额 ' + fmtQ(d.remaining) + (basis ? ' · ' + basis : '') + (d.eta_at ? ' · 约 ' + qFmtMDHM(Date.parse(d.eta_at) / 1000) : '')));
+    }
+  } else {
+    const quiet = b['1h'] && b['1h'].per_hour === 0;
+    tiles.push(tile('预计耗尽', '—',
+      (d.remaining != null ? '余额 ' + fmtQ(d.remaining) + ' · ' : '')
+      + (quiet ? '近 1 小时无消耗' : '消耗速度不足，无法估算')));
+  }
+  $('qtiles').innerHTML = tiles.join('');
+}
+
+function renderQuota() {
+  const d = QUOTA;
+  if (!d) return;
+  const st = $('qstatus');
+  if (d.ok) { st.textContent = '实时'; st.className = 'badge ok'; }
+  else if (d.error_kind === 'no_key') { st.textContent = '未配置 Key'; st.className = 'badge warn'; }
+  else if (d.updated_ts) { st.textContent = '重试中'; st.className = 'badge warn'; }
+  else { st.textContent = '不可用'; st.className = 'badge err'; }
+
+  const h = d.history || {}, sy = h.sync || {};
+  const meta = [];
+  if (d.updated_at) meta.push('余额更新 ' + fmtClock(d.updated_at));
+  if (h.mode === 'admin') meta.push('历史 ' + (h.row_count || 0) + ' 笔');
+  else meta.push('本机采样 ' + (d.ledger_count || 0) + ' 点');
+  if (d.age_s != null && !d.ok) meta.push(d.age_s + 's 前');
+  $('qmeta').textContent = meta.join(' · ');
+
+  renderQuotaTiles(d);
+  drawQuotaChart(d);
+
+  const notes = [];
+  if (h.mode === 'admin') {
+    notes.push('后台历史 ' + h.row_count + ' 笔（' + fmtFull(h.earliest) + ' → ' + fmtFull(h.latest) + '）');
+    if (sy.synced_at) notes.push('同步于 ' + fmtClock(sy.synced_at));
+    if (sy.error) notes.push('同步失败：' + sy.error);
+    if (h.tail_extra > 0.5) notes.push('未入账明细 ' + fmtQ(h.tail_extra) + ' 计入实时点');
+    notes.push('余额 = 周期额度 − 周期内逐笔扣减' + (d.limit != null ? '（历史周期按当前额度 ' + fmtQ(d.limit, 0) + '）' : ''));
+  } else {
+    notes.push('仅本机采样（' + (d.series_start ? fmtFull(d.series_start) + ' 起' : '等待首次采样') + '）');
+    if (sy.error) notes.push('后台历史不可用：' + sy.error);
+    else if (!sy.has_auth) notes.push('未连接后台历史，点「后台登录态」或「从 Chrome 读取」');
+    notes.push('扣减粒度 ≤ ' + (d.fast_interval_s || 1) + 's（请求中）/ ' + (d.poll_interval_s || 5) + 's（空闲）');
+  }
+  if (h.truncated) notes.push('数据点过多已抽稀');
+  notes.push('自动刷新 5s');
+  if (d.error_kind === 'no_key') notes.push('请先在下方「凭证」卡片保存 WorkBuddy API Key');
+  else if (d.error) notes.push('余额接口错误：' + d.error);
+  $('qnote').textContent = notes.join(' · ');
+}
+
+function drawQuotaChart(d) {
+  const box = $('qchart');
+  if (!box) return;
+  const W = Math.max(360, Math.floor(box.clientWidth || 960));
+  const H = Math.max(230, Math.floor(box.clientHeight || 270));
+  const m = { l: 68, r: 18, t: 30, b: 30 };
+  const pw = W - m.l - m.r, ph = H - m.t - m.b, bottom = m.t + ph, right = W - m.r;
+  const h = d.history || {};
+  const view = QUOTA_VIEW;
+  const fail = (msg) => { box.innerHTML = '<div class="qempty">' + esc(msg) + '</div>'; QUOTA_CHART = null; };
+  if (!h.points) { fail('等待额度数据…'); return; }
+  let x0 = Number(h.x0), x1 = Number(h.x1);
+  if (!isFinite(x0) || !isFinite(x1) || !(x1 > x0)) { x1 = Date.now() / 1000; x0 = x1 - 3600; }
+  const span = x1 - x0;
+  const sx = (t) => m.l + (Math.max(x0, Math.min(x1, t)) - x0) / span * pw;
+  const noData = !(h.points || []).length && !(h.events || []).length && !d.updated_ts && d.remaining == null;
+  if (noData) {
+    fail(d.error_kind === 'no_key' ? '未配置 API Key，无法读取账户额度' : '暂无额度数据，等待首次轮询…');
+    return;
+  }
+
+  let pts = [], bins = [], ratePts = [], rateW = 0, title = '';
+  let yMin = 0, yMax = 1, tickInfo = null, limitedPlot = false;
+  if (view === 'balance') {
+    limitedPlot = h.balance_available !== false && d.unlimited !== true;
+    const baseV = Number(h.base && h.base.b);
+    pts.push({ t: x0, v: isFinite(baseV) ? baseV : 0, k: 'base' });
+    for (const p of (h.points || [])) {
+      if (p.b == null || !isFinite(p.b) || p.t <= x0) continue;
+      pts.push({ t: p.t, v: p.b, k: p.k, c: p.c, m: p.m });
+    }
+    let maxV = 0;
+    for (const p of pts) if (p.v > maxV) maxV = p.v;
+    if (limitedPlot) {
+      yMax = Math.max(Number(h.y_max) || 0, maxV);
+      if (!(yMax > 0)) yMax = Math.max(1, Number(d.limit) || 1);
+      tickInfo = qBalanceTicks(yMax);
+      yMax = tickInfo.ticks[tickInfo.ticks.length - 1];
+      title = '余额 (credits) · 满额 ' + fmtQ(h.y_max != null ? h.y_max : d.limit, 0);
+    } else {
+      title = '累计已用 (credits' + (d.unlimited ? ' · 额度不限' : '') + ')';
+      if (!(maxV > 0) && !pts.some((p) => p.k !== 'base')) { fail('该时间范围内没有消耗记录'); return; }
+      tickInfo = qNiceTicks(0, Math.max(maxV, 1) * 1.12, 4);
+      yMin = 0; yMax = tickInfo.max;
+    }
+  } else if (view === 'delta') {
+    const evs = (h.events || []).filter((e) => e.t > x0 && e.t <= x1 && e.c > 0);
+    if (!evs.length) { fail('该时间范围内没有扣减记录'); return; }
+    const binPx = Math.max(1.5, Math.min(8, pw / Math.max(1, evs.length) * 0.9));
+    const map = new Map();
+    for (const e of evs) {
+      const idx = Math.floor((sx(e.t) - m.l) / binPx);
+      let b = map.get(idx);
+      if (!b) { b = { idx, sum: 0, n: 0, models: {}, t0: e.t, t1: e.t }; map.set(idx, b); }
+      b.sum += e.c; b.n += 1;
+      if (e.t < b.t0) b.t0 = e.t;
+      if (e.t > b.t1) b.t1 = e.t;
+      const mm = e.m || '未知模型';
+      b.models[mm] = (b.models[mm] || 0) + 1;
+    }
+    bins = [...map.values()].sort((a, b) => a.idx - b.idx);
+    let total = 0, maxV = 0;
+    for (const b of bins) {
+      b.v = Math.round(b.sum * 100) / 100;
+      total += b.sum;
+      if (b.v > maxV) maxV = b.v;
+      let best = '', bn = 0;
+      for (const k in b.models) if (b.models[k] > bn) { bn = b.models[k]; best = k; }
+      b.top = best;
+      b.tx0 = m.l + b.idx * binPx;
+      b.w = Math.max(1, Math.min(10, binPx * 0.82));
+      b.tx1 = Math.min(right, b.tx0 + b.w);
+    }
+    tickInfo = qNiceTicks(0, Math.max(maxV, 0.01) * 1.12, 4);
+    yMin = 0; yMax = tickInfo.max;
+    title = '单次扣减 (credits) · 区间合计 ' + fmtQ(total) + ' · ' + evs.length + ' 次扣减'
+      + (evs.length > bins.length ? ' · 按像素聚合' : '');
+  } else {
+    const evs = (h.events || []).slice().sort((a, b) => a.t - b.t);
+    rateW = Number(h.rate_window_s) || 3600;
+    const N = Math.max(48, Math.min(260, Math.floor(pw / 2)));
+    let l = 0, r = 0, winSum = 0, maxV = 0;
+    for (let i = 0; i <= N; i++) {
+      const t = x0 + span * i / N;
+      while (r < evs.length && evs[r].t <= t) { winSum += evs[r].c; r++; }
+      while (l < r && evs[l].t <= t - rateW) { winSum -= evs[l].c; l++; }
+      const v = Math.max(0, winSum / rateW * 3600);
+      ratePts.push({ t, v, sum: Math.max(0, winSum) });
+      if (v > maxV) maxV = v;
+    }
+    if (!(maxV > 0)) { fail('该时间段内没有消耗记录'); return; }
+    tickInfo = qNiceTicks(0, maxV * 1.12, 4);
+    yMin = 0; yMax = tickInfo.max;
+    title = '消耗速率 (credits/时) · 近 ' + (Q_WIN_LABEL[rateW] || (rateW / 3600) + ' 小时') + '滚动窗口';
+  }
+  if (!tickInfo) return;
+  if (yMax - yMin < 1e-9) yMax = yMin + 1;
+  const sy = (v) => m.t + ph - (Math.max(yMin, Math.min(yMax, v)) - yMin) / (yMax - yMin) * ph;
+
+  let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H
+    + '" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif">';
+  svg += '<defs><linearGradient id="qgrad" x1="0" y1="0" x2="0" y2="1">'
+    + '<stop offset="0%" stop-color="var(--acc)" stop-opacity="0.30"/>'
+    + '<stop offset="100%" stop-color="var(--acc)" stop-opacity="0.02"/></linearGradient>'
+    + '<clipPath id="qclip"><rect x="' + m.l + '" y="' + m.t + '" width="' + pw + '" height="' + ph + '"/></clipPath></defs>';
+
+  for (const tv of tickInfo.ticks) {
+    const y = sy(tv);
+    svg += '<line x1="' + m.l + '" y1="' + y.toFixed(1) + '" x2="' + right + '" y2="' + y.toFixed(1)
+      + '" stroke="var(--bd)" stroke-width="1" opacity="' + (Math.abs(tv) < 1e-9 ? '0.85' : '0.4') + '"/>';
+    svg += '<text x="' + (m.l - 8) + '" y="' + (y + 4).toFixed(1)
+      + '" text-anchor="end" font-size="11" fill="var(--mut)">' + esc(qAxisNum(tv, tickInfo.step)) + '</text>';
+  }
+  const xt = qTimeAxis(x0, x1, pw);
+  for (const tk of xt) {
+    const x = m.l + tk.x;
+    if (tk.anchor === 'middle') {
+      svg += '<line x1="' + x.toFixed(1) + '" y1="' + m.t + '" x2="' + x.toFixed(1) + '" y2="' + bottom
+        + '" stroke="var(--bd)" stroke-width="1" opacity="0.22"/>';
+    }
+    svg += '<text x="' + x.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="' + tk.anchor
+      + '" font-size="11" fill="var(--mut)">' + esc(tk.label) + '</text>';
+  }
+  svg += '<text x="' + m.l + '" y="15" font-size="11" fill="var(--mut)">' + esc(title) + '</text>';
+
+  svg += '<g clip-path="url(#qclip)">';
+  if (view === 'balance') {
+    let dl = 'M' + sx(pts[0].t).toFixed(1) + ',' + sy(pts[0].v).toFixed(1);
+    let prevV = pts[0].v;
+    for (let i = 1; i < pts.length; i++) {
+      const p = pts[i], x = sx(p.t).toFixed(1);
+      dl += 'L' + x + ',' + sy(prevV).toFixed(1) + 'L' + x + ',' + sy(p.v).toFixed(1);
+      prevV = p.v;
+    }
+    const xr = sx(x1).toFixed(1);
+    dl += 'L' + xr + ',' + sy(prevV).toFixed(1);
+    const area = dl + 'L' + xr + ',' + bottom.toFixed(1) + 'L' + sx(x0).toFixed(1) + ',' + bottom.toFixed(1) + 'Z';
+    svg += '<path d="' + area + '" fill="url(#qgrad)"/>';
+    svg += '<path d="' + dl + '" fill="none" stroke="var(--acc)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+    svg += '<circle cx="' + xr + '" cy="' + sy(prevV).toFixed(1) + '" r="7" fill="var(--acc)" opacity="0.18"/>';
+    svg += '<circle cx="' + xr + '" cy="' + sy(prevV).toFixed(1) + '" r="3.5" fill="var(--acc)"/>';
+  } else if (view === 'delta') {
+    for (const b of bins) {
+      const y = sy(b.v), hgt = Math.max(1, bottom - y);
+      svg += '<rect x="' + b.tx0.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + b.w.toFixed(2)
+        + '" height="' + hgt.toFixed(1) + '" fill="var(--warn)" opacity="0.88"/>';
+    }
+  } else {
+    let dl = '';
+    for (let i = 0; i < ratePts.length; i++) {
+      const p = ratePts[i];
+      dl += (i ? 'L' : 'M') + sx(p.t).toFixed(1) + ',' + sy(p.v).toFixed(1);
+    }
+    const area = dl + 'L' + sx(x1).toFixed(1) + ',' + bottom.toFixed(1) + 'L' + m.l + ',' + bottom.toFixed(1) + 'Z';
+    svg += '<path d="' + area + '" fill="url(#qgrad)"/>';
+    svg += '<path d="' + dl + '" fill="none" stroke="var(--acc)" stroke-width="2" stroke-linejoin="round"/>';
+    const lp = ratePts[ratePts.length - 1];
+    svg += '<circle cx="' + sx(lp.t).toFixed(1) + '" cy="' + sy(lp.v).toFixed(1) + '" r="3.5" fill="var(--acc)"/>';
+  }
+  svg += '</g>';
+  svg += '<g class="qh" style="display:none;pointer-events:none">'
+    + '<line class="qh-line" y1="' + m.t + '" y2="' + bottom + '" stroke="var(--mut)" stroke-width="1" stroke-dasharray="3 3"/>'
+    + '<circle class="qh-dot" r="4" fill="var(--fg)" stroke="var(--bg)" stroke-width="2"/></g>';
+  svg += '</svg>';
+  box.innerHTML = svg;
+  QUOTA_CHART = { view, W, H, m, pw, ph, x0, x1, yMin, yMax, sx, sy, pts, bins, ratePts, rateW, span, limitedPlot };
+}
+
+function initQuotaChartHover() {
+  const box = $('qchart');
+  const tip = $('qtip');
+  if (!box || !tip) return;
+  const hide = () => {
+    tip.hidden = true;
+    const g = box.querySelector('.qh');
+    if (g) g.style.display = 'none';
+  };
+  box.addEventListener('mousemove', (ev) => {
+    const g = QUOTA_CHART, d = QUOTA;
+    if (!g || !d) { hide(); return; }
+    const rect = box.getBoundingClientRect();
+    if (!rect.width || !rect.height) { hide(); return; }
+    const px = (ev.clientX - rect.left) * (g.W / rect.width);
+    if (px < g.m.l - 2 || px > g.W - g.m.r + 2) { hide(); return; }
+    const t = g.x0 + (px - g.m.l) / g.pw * (g.x1 - g.x0);
+    const rows = [];
+    let cx = px, cy = null;
+    if (g.view === 'balance') {
+      if (!g.pts.length) { hide(); return; }
+      let p = g.pts[0];
+      for (const q of g.pts) { if (q.t <= t + 1e-9) p = q; else break; }
+      cy = g.sy(p.v);
+      rows.push('<div><b>' + qFmtFull(t) + '</b></div>');
+      if (g.limitedPlot) {
+        rows.push('<div><span class="m">余额 </span><b>' + fmtQ(p.v) + '</b>'
+          + '<span class="m"> / ' + fmtQ(g.yMax, 2) + '</span></div>');
+      } else {
+        rows.push('<div><span class="m">累计已用 </span><b>' + fmtQ(p.v) + '</b></div>');
+      }
+      if (p.k === 'use' && p.c != null) {
+        rows.push('<div><span class="m">本次扣减 </span><b>−' + fmtQ(p.c, 2) + '</b>'
+          + (p.m ? '<span class="m"> · ' + esc(p.m) + '</span>' : '') + '</div>');
+      } else if (p.k === 'reset') {
+        rows.push('<div class="m">新计费周期开始 · 额度恢复</div>');
+      } else if (p.k === 'live') {
+        rows.push('<div class="m">实时余额（' + (d.updated_at ? fmtClock(d.updated_at) : '—') + ' 采样）</div>');
+      } else if (p.k === 'base') {
+        rows.push('<div class="m">区间起点余额</div>');
+      }
+    } else if (g.view === 'delta') {
+      if (!g.bins.length) { hide(); return; }
+      let best = null, bd = Infinity;
+      for (const b of g.bins) {
+        const dd = Math.abs((b.tx0 + b.tx1) / 2 - px);
+        if (dd < bd) { bd = dd; best = b; }
+      }
+      if (!best || bd > 14) { hide(); return; }
+      cx = (best.tx0 + best.tx1) / 2; cy = g.sy(best.v);
+      const t0 = qFmtFull(best.t0), t1 = qFmtFull(best.t1);
+      rows.push('<div><b>' + (t0 !== t1 ? t0 + ' – ' + t1.slice(11) : t0) + '</b></div>');
+      rows.push('<div><span class="m">扣减合计 </span><b>' + fmtQ(best.v) + '</b><span class="m"> · ' + best.n + ' 次扣减</span></div>');
+      if (best.top) rows.push('<div class="m">主要模型 ' + esc(best.top) + '</div>');
+    } else {
+      if (!g.ratePts.length) { hide(); return; }
+      let best = g.ratePts[0], bd = Infinity;
+      for (const p of g.ratePts) { const dd = Math.abs(p.t - t); if (dd < bd) { bd = dd; best = p; } }
+      cx = g.sx(best.t); cy = g.sy(best.v);
+      rows.push('<div><b>' + qFmtFull(best.t) + '</b></div>');
+      rows.push('<div><span class="m">速率 </span><b>' + fmtQ(best.v, 1) + '</b><span class="m"> / 时</span></div>');
+      rows.push('<div class="m">近 ' + (Q_WIN_LABEL[g.rateW] || Math.round(g.rateW / 60) + ' 分钟') + ' 消耗 ' + fmtQ(best.sum) + '</div>');
+    }
+    const grp = box.querySelector('.qh');
+    if (grp && cy != null) {
+      grp.style.display = '';
+      const line = grp.querySelector('.qh-line'), dot = grp.querySelector('.qh-dot');
+      const lx = Math.max(g.m.l, Math.min(g.W - g.m.r, cx));
+      line.setAttribute('x1', lx.toFixed(1)); line.setAttribute('x2', lx.toFixed(1));
+      dot.setAttribute('cx', lx.toFixed(1)); dot.setAttribute('cy', cy.toFixed(1));
+    }
+    tip.innerHTML = rows.join('');
+    tip.hidden = false;
+    const tw = tip.offsetWidth, th = tip.offsetHeight;
+    const relX = ev.clientX - rect.left, relY = ev.clientY - rect.top;
+    let left = relX + 14;
+    if (left + tw > rect.width - 4) left = Math.max(4, relX - tw - 14);
+    let top = relY - th - 12;
+    if (top < 4) top = Math.min(rect.height - th - 4, relY + 14);
+    tip.style.left = left + 'px';
+    tip.style.top = Math.max(4, top) + 'px';
+  });
+  box.addEventListener('mouseleave', hide);
+}
+
+function quotaRange() {
+  return ($('qrange') || {}).value || '24h';
+}
+
+async function loadQuota() {
+  try {
+    const r = await apiFetch('/api/quota?range=' + encodeURIComponent(quotaRange()));
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    QUOTA = await r.json();
+    renderQuota();
+  } catch (e) {
+    const st = $('qstatus');
+    if (st) { st.textContent = '离线'; st.className = 'badge err'; }
+  }
+}
+
+async function refreshQuota() {
+  const btn = $('qrefresh');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await apiFetch('/api/quota/refresh?range=' + encodeURIComponent(quotaRange()), { method: 'POST' });
+    if (r.ok) { QUOTA = await r.json(); renderQuota(); }
+  } catch (e) {}
+  if (btn) btn.disabled = false;
+}
+
+async function syncQuotaHistory() {
+  const btn = $('qsync');
+  if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
+  try {
+    const r = await apiFetch('/api/quota/history/sync?full=1&range=' + encodeURIComponent(quotaRange()), { method: 'POST' });
+    if (r.ok) { QUOTA = await r.json(); renderQuota(); }
+  } catch (e) {}
+  if (btn) { btn.disabled = false; btn.textContent = '同步历史'; }
+}
+
+function setQuotaView(v) {
+  QUOTA_VIEW = v;
+  const seg = $('qview');
+  if (seg) [...seg.querySelectorAll('button')].forEach((b) => b.classList.toggle('on', b.dataset.view === v));
+  if (QUOTA) renderQuota();
+}
+
+function openQuotaAuth() {
+  const dlg = $('qauthdlg');
+  if (!dlg) return;
+  const msg = $('qauthmsg');
+  if (msg) { msg.textContent = ''; msg.className = 'tip'; }
+  if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');
+}
+function closeQuotaAuth() {
+  const dlg = $('qauthdlg');
+  if (!dlg) return;
+  if (dlg.close) dlg.close(); else dlg.removeAttribute('open');
+}
+function quotaAuthMsg(text, cls) {
+  const msg = $('qauthmsg');
+  if (msg) { msg.textContent = text; msg.className = 'tip' + (cls ? ' ' + cls : ''); }
+}
+async function saveQuotaAuth() {
+  const ta = $('qauthcookie');
+  const val = ((ta && ta.value) || '').trim();
+  if (!val) { quotaAuthMsg('请粘贴 Cookie', 'warn'); return; }
+  const btn = $('qauthsave');
+  if (btn) btn.disabled = true;
+  quotaAuthMsg('校验登录态并回填全部历史…');
+  try {
+    const r = await apiFetch('/api/quota/auth?range=' + encodeURIComponent(quotaRange()), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cookie: val }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok) {
+      QUOTA = body; renderQuota();
+      if (ta) ta.value = '';
+      closeQuotaAuth();
+    } else {
+      quotaAuthMsg((body.error && body.error.message) || '保存失败', 'err');
+    }
+  } catch (e) { quotaAuthMsg('请求失败', 'err'); }
+  if (btn) btn.disabled = false;
+}
+async function importQuotaAuthChrome() {
+  const btn = $('qauthchrome');
+  if (btn) btn.disabled = true;
+  quotaAuthMsg('从 Chrome 读取登录态并回填全部历史…');
+  try {
+    const r = await apiFetch('/api/quota/auth/import-chrome?range=' + encodeURIComponent(quotaRange()), { method: 'POST' });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok) {
+      QUOTA = body; renderQuota();
+      closeQuotaAuth();
+    } else {
+      quotaAuthMsg((body.error && body.error.message) || '读取失败', 'err');
+    }
+  } catch (e) { quotaAuthMsg('请求失败', 'err'); }
+  if (btn) btn.disabled = false;
+}
+
 loadConfig();
 loadUpstream();
 loadStats();
 loadKeyStatus();
+loadQuota();
+initQuotaChartHover();
 setInterval(loadStats, 5000);
+setInterval(loadQuota, 5000);
 setInterval(loadConfig, 30000);
+let __qResizeT = 0;
+window.addEventListener('resize', () => {
+  clearTimeout(__qResizeT);
+  __qResizeT = setTimeout(() => { if (QUOTA) renderQuota(); }, 120);
+});

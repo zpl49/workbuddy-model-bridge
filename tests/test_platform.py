@@ -11,11 +11,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from backend import config, protocol, server, stats, streaming, translate, upstream  # noqa: E402
+from backend import config, protocol, quota, quota_history, server, stats, streaming, translate, upstream  # noqa: E402
 
 
 def parse_sse(gen):
@@ -90,6 +91,40 @@ class TestTranslate(unittest.TestCase):
         self.assertEqual([m["role"] for m in msgs[1:]],
                          ["user", "assistant", "user"])
         self.assertEqual(msgs[3]["content"], "next")
+
+    def test_mid_conversation_developer_stays_in_place(self):
+        body = {
+            "instructions": "Top instructions.",
+            "input": [
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text", "text": "Stable dev prefix"}]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "run a command"}]},
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "done"}]},
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text",
+                     "text": "<command_sessions>running 1</command_sessions>"}]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "next"}]},
+            ],
+        }
+        payload, _ = translate.responses_to_chat(body, "up-model")
+        msgs = payload["messages"]
+        self.assertEqual(msgs[0]["role"], "system")
+        self.assertIn("Top instructions.", msgs[0]["content"])
+        self.assertIn("Stable dev prefix", msgs[0]["content"])
+        self.assertNotIn("command_sessions", msgs[0]["content"])
+        self.assertEqual([m["role"] for m in msgs[1:]],
+                         ["user", "assistant", "system", "user"])
+        self.assertEqual(msgs[3]["content"],
+                         "<command_sessions>running 1</command_sessions>")
+        # Same leading prefix as a request without the dynamic note, so the
+        # cached prefix stays valid across turns.
+        body2 = dict(body, input=[i for i in body["input"] if "command_sessions"
+                                  not in str(i.get("content"))])
+        msgs2 = translate.responses_to_chat(body2, "up-model")[0]["messages"]
+        self.assertEqual(msgs2[0]["content"], msgs[0]["content"])
 
     def test_input_string_and_image_parts(self):
         payload, _ = translate.responses_to_chat({"input": "plain"}, "m")
@@ -605,6 +640,497 @@ class TestStats(unittest.TestCase):
             self.assertEqual(st.summary()["recent"][0]["upstream_id"], "")
 
 
+class TestQuota(unittest.TestCase):
+    @staticmethod
+    def _payload(credit, limit=4000, cycle="2026-12-18 00:00:00",
+                 cycle_end="2027-01-15 23:59:59",
+                 reset="2027-01-16 00:00:00", code=0):
+        return {"code": code, "msg": "OK", "data": {
+            "credit": credit, "limitNum": limit,
+            "cycleStartTime": cycle, "cycleEndTime": cycle_end,
+            "cycleResetTime": reset}}
+
+    @staticmethod
+    def _row(rid, when, credit, model="m1"):
+        return {"id": rid, "t": quota_history.parse_cn_time(when), "c": float(credit), "m": model}
+
+    class _StubHistory:
+        def __init__(self, rows, status=None):
+            self.rows = rows
+            self._status = status or {
+                "available": True, "row_count": len(rows), "has_auth": True,
+                "source": "chrome", "synced_at": "2026-12-16T04:00:00+00:00",
+                "ok": True, "error": None, "error_kind": None, "latest": None,
+                "earliest": None, "full_synced_at": "2026-12-16T04:00:00+00:00"}
+
+        def all_rows(self):
+            return sorted([dict(r) for r in self.rows], key=lambda r: (r["t"], r["id"]))
+
+        def status(self):
+            return dict(self._status)
+
+        def run_sync(self, full=False):
+            return True
+
+    def test_parse_usage_and_errors(self):
+        u = quota.parse_usage(self._payload(2882.3))
+        self.assertAlmostEqual(u["credit"], 2882.3)
+        self.assertAlmostEqual(u["limit"], 4000.0)
+        self.assertAlmostEqual(u["remaining"], 1117.7)
+        self.assertFalse(u["unlimited"])
+        self.assertEqual(u["cycle_start"], "2026-12-18 00:00:00")
+        self.assertEqual(u["cycle_end"], "2027-01-15 23:59:59")
+        self.assertEqual(u["reset_at"], "2027-01-16 00:00:00")
+        # data object directly with the snake_case variant
+        u2 = quota.parse_usage({"credit": 1.5, "limit_num": 100, "cycleStartTime": ""})
+        self.assertEqual(u2["remaining"], 98.5)
+        # negative limit means unlimited
+        u3 = quota.parse_usage({"credit": 5, "limitNum": -1})
+        self.assertTrue(u3["unlimited"])
+        self.assertIsNone(u3["remaining"])
+        with self.assertRaises(ValueError):
+            quota.parse_usage({"code": 1001, "msg": "denied"})
+        with self.assertRaises(ValueError):
+            quota.parse_usage({"code": 0, "data": {"credit": 1}})
+        with self.assertRaises(ValueError):
+            quota.parse_usage("nope")
+
+    def test_timezone_is_beijing(self):
+        # 2026-12-16 00:00:00 in Beijing == 2026-12-15 16:00:00 UTC
+        self.assertEqual(quota_history.parse_cn_time("2026-12-16 00:00:00"),
+                         quota_history.parse_cn_time("2026-12-15 16:00:00") + 8 * 3600)
+        self.assertEqual(quota_history.parse_cn_time("2026-12-16 00:00:00"),
+                         1797350400.0)
+        self.assertIsNone(quota_history.parse_cn_time("garbage"))
+
+    def test_tracker_records_changes_and_persists(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "quota-samples.jsonl"
+            clock = {"t": 1000.0}
+            state = {"resp": self._payload(100.0), "fail": False}
+
+            def fetcher(_key):
+                if state["fail"]:
+                    raise RuntimeError("boom")
+                return state["resp"]
+
+            q = quota.QuotaTracker(path, poll_interval=5, fast_interval=1,
+                                   fetcher=fetcher, now=lambda: clock["t"])
+            self.assertTrue(q.poll_once())
+            self.assertEqual(len(q.samples), 1)
+            self.assertEqual(q.state["used"], 100.0)
+            self.assertEqual(q.state["remaining"], 3900.0)
+            self.assertTrue(q.state["ok"])
+            self.assertIsNone(q.samples[0]["delta"])
+            clock["t"] = 1005.0
+            self.assertTrue(q.poll_once())
+            self.assertEqual(len(q.samples), 1)
+            self.assertEqual(q._observed["t"], 1005.0)
+            clock["t"] = 1010.0
+            state["resp"] = self._payload(100.5)
+            self.assertTrue(q.poll_once())
+            self.assertEqual(len(q.samples), 2)
+            s2 = q.samples[1]
+            self.assertEqual((s2["t"], s2["since"]), (1010.0, 1005.0))
+            self.assertAlmostEqual(s2["delta"], 0.5)
+            self.assertEqual(q.state["remaining"], 3899.5)
+            clock["t"] = 1015.0
+            state["fail"] = True
+            self.assertFalse(q.poll_once())
+            self.assertFalse(q.state["ok"])
+            self.assertEqual(q.state["error_kind"], "api")
+            self.assertIn("boom", q.state["error"])
+            self.assertEqual(q.state["used"], 100.5)
+            self.assertEqual(len(q.samples), 2)
+            state["fail"] = False
+            clock["t"] = 1020.0
+            q2 = quota.QuotaTracker(path, fetcher=fetcher, now=lambda: clock["t"])
+            self.assertEqual(len(q2.samples), 2)
+            self.assertEqual(q2.state["used"], 100.5)
+            self.assertTrue(q2.poll_once())
+            self.assertEqual(len(q2.samples), 2)
+            clock["t"] = 2000.0
+            state["resp"] = self._payload(102.0)
+            self.assertTrue(q2.poll_once())
+            self.assertEqual(len(q2.samples), 3)
+            self.assertEqual(q2.samples[-1]["since"], 1020.0)
+            self.assertAlmostEqual(q2.samples[-1]["delta"], 1.5)
+            lines = [l for l in path.read_text().splitlines() if l.strip()]
+            self.assertEqual(len(lines), 3)
+            with open(path, "a") as fh:
+                fh.write("not json\n{\"t\": 1}\n")
+            q3 = quota.QuotaTracker(path, fetcher=fetcher, now=lambda: clock["t"])
+            self.assertEqual(len(q3.samples), 3)
+
+    def test_cycle_change_and_unlimited(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "q.jsonl"
+            clock = {"t": 0.0}
+            resp = {"p": self._payload(3950.0, cycle="2026-11-16 00:00:00")}
+            q = quota.QuotaTracker(path, fetcher=lambda _k: resp["p"],
+                                   now=lambda: clock["t"])
+            self.assertTrue(q.poll_once())
+            clock["t"] = 10.0
+            resp["p"] = self._payload(2.0, cycle="2026-12-16 00:00:00")
+            self.assertTrue(q.poll_once())
+            self.assertIsNone(q.samples[-1]["delta"])
+            self.assertEqual(q.samples[-1]["cycle"], "2026-12-16 00:00:00")
+            clock["t"] = 20.0
+            resp["p"] = self._payload(3.25, cycle="2026-12-16 00:00:00")
+            self.assertTrue(q.poll_once())
+            self.assertAlmostEqual(q.samples[-1]["delta"], 1.25)
+            clock["t"] = 30.0
+            resp["p"] = self._payload(3.25, limit=-1, cycle="2026-12-16 00:00:00")
+            self.assertTrue(q.poll_once())
+            self.assertTrue(q.state["unlimited"])
+            self.assertIsNone(q.state["remaining"])
+            self.assertIsNone(q.samples[-1]["delta"])
+
+    def test_snapshot_ledger_fallback_and_ranges(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "q.jsonl"
+            t0 = quota_history.parse_cn_time("2026-12-18 00:00:00")
+            clock = {"t": 0.0}
+            resp = {"p": self._payload(0.0)}
+            q = quota.QuotaTracker(path, fetcher=lambda _k: resp["p"],
+                                   now=lambda: t0 + clock["t"])
+            self.assertTrue(q.poll_once())
+            for i in range(1, 121):  # 2 hours, +6 credits per minute = 360/h
+                clock["t"] = float(i * 60)
+                resp["p"] = self._payload(i * 6.0)
+                self.assertTrue(q.poll_once())
+            self.assertEqual(len(q.samples), 121)
+
+            snap = q.snapshot("1h")
+            self.assertTrue(snap["ok"])
+            self.assertEqual(snap["used"], 720.0)
+            self.assertEqual(snap["remaining"], 3280.0)
+            self.assertEqual(snap["used_pct"], 18.0)
+            # x axis always spans the whole selected range
+            self.assertEqual(snap["window_start"], t0 + 7200 - 3600)
+            self.assertEqual(snap["window_end"], t0 + 7200)
+            h = snap["history"]
+            self.assertEqual(h["mode"], "ledger")
+            self.assertFalse(h["available"])
+            self.assertEqual((h["x0"], h["x1"]), (t0 + 3600, t0 + 7200))
+            self.assertEqual(h["y_max"], 4000.0)          # historical max balance
+            self.assertEqual(h["base"]["b"], 3640.0)      # balance at x0
+            self.assertEqual(h["base"]["t"], t0 + 3600)
+            self.assertTrue(all(p["t"] > t0 + 3600 for p in h["points"]))
+            self.assertEqual(h["points"][-1]["k"], "live")
+            self.assertEqual(h["points"][-1]["b"], 3280.0)
+            self.assertAlmostEqual(snap["burn"]["15m"]["per_hour"], 360.0)
+            self.assertAlmostEqual(snap["burn"]["15m"]["consumed"], 90.0)
+            self.assertAlmostEqual(snap["burn"]["1h"]["per_hour"], 360.0)
+            self.assertAlmostEqual(snap["burn"]["6h"]["per_hour"], 360.0)
+            self.assertEqual(snap["burn"]["6h"]["span_s"], 7200.0)
+            self.assertEqual(snap["eta_basis"], "1h")
+            self.assertEqual(snap["eta_span_s"], 3600.0)
+            self.assertAlmostEqual(snap["eta_s"], 32800.0, places=0)
+            self.assertFalse(snap["eta_crosses_cycle"])
+            self.assertAlmostEqual(snap["cycle_pace_per_hour"], 360.0)
+            self.assertEqual(snap["cycle"]["current"], "2026-12-18 00:00:00")
+            self.assertEqual(snap["poll_interval_s"], quota.QUOTA_POLL_S)
+            self.assertEqual(snap["fast_interval_s"], quota.QUOTA_FAST_POLL_S)
+
+            cyc = q.snapshot("cycle")
+            self.assertEqual((cyc["history"]["x0"], cyc["history"]["x1"]), (t0, t0 + 7200))
+            self.assertEqual(cyc["history"]["y_max"], 4000.0)
+            al = q.snapshot("all")
+            self.assertEqual((al["history"]["x0"], al["history"]["x1"]), (t0, t0 + 7200))
+            d7 = q.snapshot("7d")
+            self.assertEqual(d7["history"]["x0"], t0 + 7200 - 7 * 86400)
+            self.assertEqual(d7["history"]["y_max"], 4000.0)
+            with self.assertRaises(ValueError):
+                q.snapshot("bogus")
+
+    def test_snapshot_admin_history_series(self):
+        with tempfile.TemporaryDirectory() as td:
+            t_now = quota_history.parse_cn_time("2026-12-16 12:00:00")
+            rows = [
+                {"id": "r1", "t": quota_history.parse_cn_time("2026-11-20 10:00:00"), "c": 10.0, "m": "a"},
+                {"id": "r2", "t": quota_history.parse_cn_time("2026-11-20 10:00:05"), "c": 0.0, "m": "a"},
+                {"id": "r3", "t": quota_history.parse_cn_time("2026-12-01 09:00:00"), "c": 30.0, "m": "b"},
+                {"id": "r4", "t": quota_history.parse_cn_time("2026-12-16 10:00:00"), "c": 20.0, "m": "c"},
+                {"id": "r5", "t": quota_history.parse_cn_time("2026-12-16 11:30:00"), "c": 15.0, "m": "c"},
+            ]
+            stub = self._StubHistory(rows)
+            path = Path(td) / "ledger.jsonl"
+            q = quota.QuotaTracker(
+                path, fetcher=lambda _k: self._payload(60.0, cycle="2026-12-16 00:00:00"),
+                now=lambda: t_now, history=stub)
+            self.assertTrue(q.poll_once())
+            snap = q.snapshot("24h")
+            h = snap["history"]
+            self.assertEqual(h["mode"], "admin")
+            self.assertTrue(h["available"])
+            self.assertEqual(h["row_count"], 5)
+            self.assertEqual(h["x0"], t_now - 86400)
+            self.assertEqual(h["x1"], t_now)
+            self.assertEqual(h["y_max"], 4000.0)
+            # 24h window starts inside the previous cycle (ended with 30+10 used)
+            self.assertEqual(h["base"]["b"], 3960.0)
+            self.assertEqual([p["k"] for p in h["points"]], ["reset", "use", "use", "live"])
+            self.assertEqual([p["b"] for p in h["points"]], [4000.0, 3980.0, 3965.0, 3940.0])
+            self.assertEqual(h["points"][0]["t"], quota_history.parse_cn_time("2026-12-16 00:00:00"))
+            self.assertEqual(h["tail_extra"], 25.0)
+            self.assertEqual(h["range_requests"], 2)
+            self.assertEqual(h["range_credits"], 35.0)
+            # burn includes the unsettled live delta in every window
+            self.assertAlmostEqual(snap["burn"]["1h"]["consumed"], 40.0)
+            self.assertAlmostEqual(snap["burn"]["1h"]["per_hour"], 40.0)
+            self.assertAlmostEqual(snap["burn"]["15m"]["consumed"], 25.0)
+            self.assertAlmostEqual(snap["burn"]["15m"]["per_hour"], 100.0)
+            self.assertEqual(snap["burn"]["1h"]["span_s"], 3600.0)
+            self.assertEqual(snap["eta_basis"], "1h")
+            self.assertAlmostEqual(snap["eta_s"], 3940.0 / 40.0 * 3600.0, places=0)
+            self.assertFalse(snap["eta_crosses_cycle"])
+            self.assertAlmostEqual(snap["cycle_pace_per_hour"], 5.0)
+
+            cyc = q.snapshot("cycle")["history"]
+            self.assertEqual(cyc["x0"], quota_history.parse_cn_time("2026-12-16 00:00:00"))
+            self.assertEqual(cyc["base"]["b"], 4000.0)
+            self.assertEqual([p["k"] for p in cyc["points"]], ["use", "use", "live"])
+            self.assertEqual(cyc["y_max"], 4000.0)
+
+            al = q.snapshot("all")["history"]
+            self.assertEqual(al["x0"], quota_history.parse_cn_time("2026-11-20 10:00:00"))
+            self.assertEqual(al["base"]["b"], 3990.0)
+            self.assertEqual([p["b"] for p in al["points"]],
+                             [3960.0, 4000.0, 3980.0, 3965.0, 3940.0])
+            self.assertEqual(sum(1 for p in al["points"] if p["k"] == "reset"), 1)
+            self.assertEqual(al["y_max"], 4000.0)
+
+            hr = q.snapshot("1h")["history"]
+            self.assertEqual(hr["x0"], t_now - 3600)
+            self.assertEqual(hr["base"]["b"], 3980.0)  # balance at 11:00 after r4
+            self.assertEqual([p["k"] for p in hr["points"]], ["use", "live"])
+            self.assertEqual([p["b"] for p in hr["points"]], [3965.0, 3940.0])
+            self.assertEqual(hr["range_credits"], 15.0)
+
+    def test_history_auth_errors_and_unlimited_series(self):
+        with tempfile.TemporaryDirectory() as td:
+            t_now = quota_history.parse_cn_time("2026-12-16 12:00:00")
+            rows = [{"id": "a", "t": t_now - 7200, "c": 12.0, "m": "x"}]
+            q = quota.QuotaTracker(
+                Path(td) / "l.jsonl",
+                fetcher=lambda _k: self._payload(12.0, limit=-1, cycle="2026-12-16 00:00:00"),
+                now=lambda: t_now, history=self._StubHistory(rows))
+            self.assertTrue(q.poll_once())
+            snap = q.snapshot("24h")
+            h = snap["history"]
+            self.assertTrue(h["unlimited"])
+            self.assertFalse(h["balance_available"])
+            self.assertEqual(h["base"]["b"], 0.0)
+            self.assertEqual(h["points"][-1]["b"], 12.0)  # cumulative used
+            self.assertIsNone(snap["remaining"])
+            self.assertIsNone(snap["eta_s"])
+
+    def test_snapshot_without_samples(self):
+        with tempfile.TemporaryDirectory() as td:
+            q = quota.QuotaTracker(Path(td) / "q.jsonl",
+                                   fetcher=lambda _k: self._payload(1.0),
+                                   now=lambda: 5000.0)
+            snap = q.snapshot("24h")
+            self.assertFalse(snap["ok"])
+            h = snap["history"]
+            self.assertEqual(h["mode"], "ledger")
+            self.assertEqual(h["points"], [])
+            self.assertFalse(h["available"])
+            self.assertIsNone(snap["limit"])
+            self.assertIsNone(snap["remaining"])
+            self.assertIsNone(snap["y_max"] if "y_max" in snap else h["y_max"])
+            self.assertIsNone(snap["eta_s"])
+            self.assertIsNone(snap["series_start"])
+            self.assertEqual(snap["window_start"], 5000.0 - 86400)
+            for value in snap["burn"].values():
+                self.assertIsNone(value)
+            q2 = quota.QuotaTracker(Path(td) / "q2.jsonl", fetcher=lambda _k: self._payload(1.0),
+                                    now=lambda: 5000.0)
+            with mock.patch.object(quota, "load_api_key", return_value=(None, "none")):
+                self.assertFalse(q2.poll_once())
+            self.assertEqual(q2.state["error_kind"], "no_key")
+
+
+class TestQuotaHistory(unittest.TestCase):
+    def test_normalize_cookie(self):
+        c = quota_history.normalize_cookie(
+            "Cookie: foo=1; session=abc==; session_2=def; tgw_l7_route=x\n")
+        self.assertEqual(c, "session=abc==; session_2=def")
+        with self.assertRaises(ValueError):
+            quota_history.normalize_cookie("session=abc")
+        with self.assertRaises(ValueError):
+            quota_history.normalize_cookie("")
+        with self.assertRaises(ValueError):
+            quota_history.normalize_cookie(None)
+
+    def test_parse_request_row(self):
+        row = quota_history.parse_request_row({
+            "requestId": "r-1", "credit": 2.5, "model": "m",
+            "requestTime": "2026-12-16 10:00:00"})
+        self.assertEqual(row["id"], "r-1")
+        self.assertEqual(row["t"], quota_history.parse_cn_time("2026-12-16 10:00:00"))
+        self.assertEqual(row["c"], 2.5)
+        self.assertEqual(row["m"], "m")
+        self.assertIsNone(quota_history.parse_request_row({"requestId": "", "credit": 1}))
+        self.assertIsNone(quota_history.parse_request_row({"requestId": "x"}))
+        zero = quota_history.parse_request_row({
+            "requestId": "r-0", "credit": 0, "requestTime": "2026-12-16 10:00:01"})
+        self.assertEqual(zero["c"], 0.0)
+
+    @staticmethod
+    def _raw(rid, when, credit, model="m"):
+        return {"requestId": rid, "credit": credit, "model": model,
+                "requestTime": when, "client": "WorkBuddy"}
+
+    def test_sync_backfill_pagination_and_incremental(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            calls = []
+            now = {"t": quota_history.parse_cn_time("2026-02-15 12:00:00")}
+
+            def caller(cookie, body):
+                calls.append(dict(body, _cookie=cookie))
+                ymd = body["startTime"][:10]
+                if body.get("pageToken") == "tok-2":
+                    return 200, json.dumps({"code": 0, "data": {
+                        "total": 1, "data": [self._raw("rC", "2026-01-10 10:00:00", 3.0)],
+                        "nextPageToken": None}})
+                if ymd == "2026-01-01":
+                    return 200, json.dumps({"code": 0, "data": {
+                        "total": 2,
+                        "data": [self._raw("rA", "2026-01-05 10:00:00", 1.5),
+                                 self._raw("rB", "2026-01-06 10:00:00", 0)],
+                        "nextPageToken": "tok-2"}})
+                return 200, json.dumps({"code": 0, "data": {
+                    "total": 1, "data": [self._raw("rD", "2026-02-15 09:00:00", 2.25)],
+                    "nextPageToken": None}})
+
+            h = quota_history.UsageHistory(
+                td / "hist.jsonl", td / "auth.json", caller=caller,
+                chrome_importer=lambda: None, now=lambda: now["t"],
+                earliest="2026-01-01", auto_import=False, overlap_s=3600)
+            self.assertFalse(h.sync(full=True))
+            self.assertEqual(h.meta["error_kind"], "auth")
+            self.assertIn("登录态", h.meta["error"])
+            h.save_auth("session=S1; session_2=S2", "manual")
+            self.assertEqual(oct((td / "auth.json").stat().st_mode & 0o777), "0o600")
+            self.assertTrue(h.sync(full=True))
+            # 2 chunks (Jan, Feb) + 1 extra page in Jan = 3 calls
+            self.assertEqual(len(calls), 3)
+            first = calls[0]
+            self.assertEqual(first["version"], 2)
+            self.assertEqual(first["timezone"], "Asia/Shanghai")
+            self.assertEqual(first["pageSize"], 1000)
+            self.assertEqual(first["startTime"], "2026-01-01 00:00:00")
+            self.assertEqual(first["endTime"], "2026-01-31 23:59:59")
+            self.assertEqual(first["_cookie"], "session=S1; session_2=S2")
+            self.assertNotIn("pageToken", first)
+            self.assertEqual(calls[1].get("pageToken"), "tok-2")
+            self.assertEqual(calls[2]["startTime"], "2026-02-01 00:00:00")
+            self.assertEqual(calls[2]["endTime"], "2026-02-15 12:00:00")
+            self.assertEqual(len(h.rows), 4)
+            self.assertEqual(h.rows["rC"]["c"], 3.0)
+            self.assertEqual(h.rows["rB"]["c"], 0.0)
+            self.assertEqual(len((td / "hist.jsonl").read_text().splitlines()), 4)
+            st = h.status()
+            self.assertTrue(st["available"])
+            self.assertTrue(st["ok"])
+            self.assertEqual(st["row_count"], 4)
+            self.assertIsNotNone(st["full_synced_at"])
+
+            # reload from disk
+            h2 = quota_history.UsageHistory(
+                td / "hist.jsonl", td / "auth.json", caller=caller,
+                chrome_importer=lambda: None, now=lambda: now["t"],
+                earliest="2026-01-01", auto_import=False)
+            self.assertEqual(len(h2.rows), 4)
+            self.assertEqual(h2.status()["source"], "manual")
+
+            # incremental: overlap window starts at now - overlap, dedupes, adds late row
+            calls.clear()
+            now["t"] += 120.0
+
+            def caller2(cookie, body):
+                calls.append(dict(body, _cookie=cookie))
+                return 200, json.dumps({"code": 0, "data": {
+                    "total": 2,
+                    "data": [self._raw("rD", "2026-02-15 09:00:00", 2.25),
+                             self._raw("rE", "2026-02-15 10:00:00", 0.5)],
+                    "nextPageToken": None}})
+
+            h2._caller = caller2
+            self.assertTrue(h2.sync(full=False))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["startTime"], "2026-02-14 12:00:00")
+            self.assertEqual(len(h2.rows), 5)
+            self.assertEqual(len((td / "hist.jsonl").read_text().splitlines()), 5)
+
+    def test_auth_refresh_from_chrome_and_persistent_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            now = quota_history.parse_cn_time("2026-02-15 12:00:00")
+            seen = []
+
+            def caller(cookie, body):
+                seen.append(cookie)
+                if "OLD" in cookie:
+                    return 401, '{"error":"invalid_token"}'
+                return 200, json.dumps({"code": 0, "data": {
+                    "total": 1, "data": [self._raw("r1", "2026-02-15 09:00:00", 1.0)],
+                    "nextPageToken": None}})
+
+            h = quota_history.UsageHistory(
+                td / "hist.jsonl", td / "auth.json", caller=caller,
+                chrome_importer=lambda: "session=NEW; session_2=NEW2",
+                now=lambda: now, earliest="2026-02-01", auto_import=True)
+            h.save_auth("session=OLD; session_2=OLD2", "manual")
+            self.assertTrue(h.sync(full=True))
+            self.assertEqual(seen[0], "session=OLD; session_2=OLD2")
+            self.assertEqual(seen[1], "session=NEW; session_2=NEW2")
+            self.assertEqual(h.status()["source"], "chrome")
+            saved = json.loads((td / "auth.json").read_text())
+            self.assertIn("session=NEW", saved["cookie"])
+
+            # no chrome fallback: sync reports auth error and keeps rows
+            def bad_caller(cookie, body):
+                return 403, "forbidden"
+            h2 = quota_history.UsageHistory(
+                td / "hist.jsonl", td / "auth2.json", caller=bad_caller,
+                chrome_importer=lambda: None, now=lambda: now,
+                earliest="2026-02-01", auto_import=True)
+            self.assertFalse(h2.sync(full=False))
+            self.assertEqual(h2.meta["error_kind"], "auth")
+            self.assertFalse(h2.status()["ok"])
+            self.assertEqual(len(h2.rows), 1)
+
+    def test_set_cookie_and_sync_validation(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            now = quota_history.parse_cn_time("2026-02-15 12:00:00")
+
+            def caller(cookie, body):
+                if "BAD" in cookie:
+                    return 401, "{}"
+                return 200, json.dumps({"code": 0, "data": {
+                    "total": 0, "data": [], "nextPageToken": None}})
+
+            h = quota_history.UsageHistory(
+                td / "h.jsonl", td / "a.json", caller=caller,
+                chrome_importer=lambda: None, now=lambda: now,
+                earliest="2026-02-01", auto_import=False)
+            with self.assertRaises(ValueError):
+                h.set_cookie_and_sync("session=BAD; session_2=BAD2")
+            self.assertFalse((td / "a.json").exists())
+            with self.assertRaises(ValueError):
+                h.validate_cookie("session-only")
+            h.set_cookie_and_sync("session=OK; session_2=OK2")
+            self.assertTrue((td / "a.json").exists())
+            self.assertTrue(h.status()["ok"])
+            with self.assertRaises(ValueError):
+                h.import_chrome_and_sync()
+
+
 class TestFrontendAssets(unittest.TestCase):
     def test_html_ids_unique_and_js_references_exist(self):
         html = (ROOT / "frontend/index.html").read_text()
@@ -618,6 +1144,22 @@ class TestFrontendAssets(unittest.TestCase):
         self.assertIn("addRow()", html)
         self.assertIn("首字", html)
 
+    def test_quota_card_is_first_and_wired(self):
+        html = (ROOT / "frontend/index.html").read_text()
+        js = (ROOT / "frontend/app.js").read_text()
+        self.assertIn('id="quota"', html)
+        self.assertLess(html.find('id="quota"'), html.find("接入信息"),
+                        "quota card must be the first card on the page")
+        for needle in ("/api/quota", "/api/quota/refresh", "/api/quota/history/sync",
+                       "/api/quota/auth", "/api/quota/auth/import-chrome",
+                       "setQuotaView", "drawQuotaChart", "loadQuota", "refreshQuota",
+                       "syncQuotaHistory", "saveQuotaAuth", "importQuotaAuthChrome",
+                       "setInterval(loadQuota, 5000)"):
+            self.assertIn(needle, js)
+        for word in ("账户额度", "余额", "单次扣减", "消耗速率", "本计费周期",
+                     'value="30d"', "同步历史", "后台登录态", "qauthdlg"):
+            self.assertIn(word, html)
+
     def test_assets_do_not_reference_removed_cli_or_privacy(self):
         for name in ("index.html", "app.js"):
             text = (ROOT / "frontend" / name).read_text().lower()
@@ -627,10 +1169,17 @@ class TestFrontendAssets(unittest.TestCase):
 
 class TestRouteCookie(unittest.TestCase):
     def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_file = upstream._routes_file
+        upstream._routes_file = Path(self._tmp.name) / "routes.json"
+        upstream._routes_loaded = False
         upstream._route_jar.clear()
 
     def tearDown(self):
         upstream._route_jar.clear()
+        upstream._routes_file = self._old_file
+        upstream._routes_loaded = False
+        self._tmp.cleanup()
 
     def test_parse_cookie_attributes(self):
         value, expires = upstream._parse_route_cookie(
@@ -643,17 +1192,83 @@ class TestRouteCookie(unittest.TestCase):
     def test_jar_is_scoped_by_account_and_session(self):
         header = "tgw_l7_route=routeA; Max-Age=120; Path=/; Secure"
         upstream.store_route_cookie("key-1", "sess-1", [header])
-        self.assertEqual(upstream.get_route_cookie("key-1", "sess-1"), "routeA")
-        self.assertIsNone(upstream.get_route_cookie("key-1", "sess-2"))
-        self.assertIsNone(upstream.get_route_cookie("key-2", "sess-1"))
+        self.assertEqual(upstream.resolve_route_cookie("key-1", "sess-1"),
+                         ("routeA", "session"))
+        # A new thread for the same account reuses the last known route.
+        self.assertEqual(upstream.resolve_route_cookie("key-1", "sess-2"),
+                         ("routeA", "account"))
+        self.assertEqual(upstream.resolve_route_cookie("key-2", "sess-1"),
+                         (None, "none"))
         upstream.store_route_cookie("key-1", "sess-1",
                                     ["tgw_l7_route=routeB; Max-Age=120; Path=/"])
-        self.assertEqual(upstream.get_route_cookie("key-1", "sess-1"), "routeB")
+        self.assertEqual(upstream.resolve_route_cookie("key-1", "sess-1"),
+                         ("routeB", "session"))
 
     def test_expired_cookie_is_dropped(self):
         upstream.store_route_cookie("key-1", "sess-1",
                                     ["tgw_l7_route=old; Max-Age=0; Path=/"])
         self.assertIsNone(upstream.get_route_cookie("key-1", "sess-1"))
+
+    def test_routes_persist_across_restart(self):
+        upstream.store_route_cookie("key-1", "sess-1",
+                                    ["tgw_l7_route=routeA; Max-Age=120; Path=/"])
+        upstream._route_jar.clear()
+        upstream._routes_loaded = False
+        self.assertEqual(upstream.resolve_route_cookie("key-1", "sess-1"),
+                         ("routeA", "session"))
+        self.assertTrue(upstream._routes_path().exists())
+
+    def test_persisted_expired_routes_are_ignored(self):
+        upstream._routes_path().write_text(
+            json.dumps({"deadbeef:sess": ["old", 1.0]}), encoding="utf-8")
+        upstream._routes_loaded = False
+        self.assertEqual(upstream.resolve_route_cookie("key-1", "sess"),
+                         (None, "none"))
+
+
+class TestPrefixAnnotation(unittest.TestCase):
+    def setUp(self):
+        upstream._last_sig.clear()
+
+    def tearDown(self):
+        upstream._last_sig.clear()
+
+    def _payload(self, msgs, tools=None, system="sys"):
+        return {"model": "m", "messages": [{"role": "system", "content": system}] + msgs,
+                "tools": tools or [{"type": "function", "function": {"name": "t"}}]}
+
+    def test_growth_is_reported_as_same(self):
+        a = self._payload([{"role": "user", "content": "hi"}])
+        self.assertEqual(upstream._prefix_annotation(a, "s1"), "new")
+        b = self._payload([{"role": "user", "content": "hi"},
+                           {"role": "assistant", "content": "yo"},
+                           {"role": "user", "content": "next"}])
+        self.assertEqual(upstream._prefix_annotation(b, "s1"), "same+2")
+
+    def test_divergent_history_reports_index(self):
+        a = self._payload([{"role": "user", "content": "hi"},
+                           {"role": "assistant", "content": "yo"}])
+        upstream._prefix_annotation(a, "s2")
+        b = self._payload([{"role": "user", "content": "hi"},
+                           {"role": "assistant", "content": "CHANGED"}])
+        self.assertEqual(upstream._prefix_annotation(b, "s2"), "diff@2")
+
+    def test_system_and_tools_changes_are_distinguished(self):
+        a = self._payload([{"role": "user", "content": "hi"}])
+        upstream._prefix_annotation(a, "s3")
+        self.assertEqual(upstream._prefix_annotation(
+            self._payload([{"role": "user", "content": "hi"}], system="other"), "s3"),
+            "sys_changed")
+        upstream._prefix_annotation(a, "s3")
+        self.assertEqual(upstream._prefix_annotation(
+            self._payload([{"role": "user", "content": "hi"}],
+                          tools=[{"type": "function", "function": {"name": "t2"}}]), "s3"),
+            "tools_changed")
+
+    def test_sessions_are_independent(self):
+        a = self._payload([{"role": "user", "content": "hi"}])
+        upstream._prefix_annotation(a, "s4")
+        self.assertEqual(upstream._prefix_annotation(a, "s5"), "new")
 
 
 class _FakeResp:

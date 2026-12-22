@@ -47,6 +47,7 @@ async def main() -> None:
             pass
     set_log_file(args.log_file)
     bridge = Bridge(args)
+    bridge.quota.start()
 
     server = None
     port = args.port
@@ -80,6 +81,7 @@ async def main() -> None:
 
     def stop() -> None:
         registry_task.cancel()
+        bridge.quota.stop()
         server.close()
 
     loop = asyncio.get_running_loop()
@@ -94,3 +96,4 @@ async def main() -> None:
             await server.serve_forever()
         finally:
             registry_task.cancel()
+            bridge.quota.stop()

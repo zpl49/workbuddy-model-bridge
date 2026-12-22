@@ -8,16 +8,18 @@ involved.
 import hashlib
 import http.client
 import json
+import os
 import re
 import socket
 import ssl
 import threading
 import time
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Iterator, Optional
 from urllib.parse import urlsplit
 
-from .config import UPSTREAM_URL
+from .config import STATE_DIR, UPSTREAM_URL
 from .credentials import load_api_key
 from .util import log
 
@@ -53,6 +55,8 @@ _ROUTE_TTL_DEFAULT = 3600.0
 _MAX_ROUTE_SESSIONS = 512
 _route_lock = threading.Lock()
 _route_jar: dict[str, tuple[str, float]] = {}
+_routes_file: Optional[Path] = None
+_routes_loaded = False
 
 
 def _parse_route_cookie(header: str) -> tuple[Optional[str], float]:
@@ -74,39 +78,166 @@ def _parse_route_cookie(header: str) -> tuple[Optional[str], float]:
     return match.group(1), expires
 
 
+def _account_bucket(api_key: str) -> str:
+    account = hashlib.sha256((api_key or "").encode()).hexdigest()[:10]
+    return f"{account}:*"
+
+
 def _session_bucket(api_key: str, session_key: str) -> str:
     account = hashlib.sha256((api_key or "").encode()).hexdigest()[:10]
     return f"{account}:{session_key or 'default'}"
 
 
-def get_route_cookie(api_key: str, session_key: str) -> Optional[str]:
-    bucket = _session_bucket(api_key, session_key)
+def _routes_path() -> Path:
+    global _routes_file
+    if _routes_file is None:
+        _routes_file = STATE_DIR / "routes.json"
+    return _routes_file
+
+
+def _ensure_routes_loaded() -> None:
+    """Restore persisted route cookies once so restarts keep node affinity."""
+    global _routes_loaded
+    if _routes_loaded:
+        return
+    _routes_loaded = True
+    try:
+        data = json.loads(_routes_path().read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(data, dict):
+        return
     now = time.time()
     with _route_lock:
+        for bucket, entry in data.items():
+            if not (isinstance(entry, list) and len(entry) == 2):
+                continue
+            value, expires = entry
+            if (isinstance(value, str) and value
+                    and isinstance(expires, (int, float)) and expires > now):
+                _route_jar.setdefault(bucket, (value, float(expires)))
+
+
+def _save_routes() -> None:
+    try:
+        with _route_lock:
+            data = {k: [v, e] for k, (v, e) in _route_jar.items()}
+        path = _routes_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def resolve_route_cookie(api_key: str, session_key: str) -> tuple[Optional[str], str]:
+    """Return (cookie, source) where source is session, account or none.
+
+    The account-level entry is the most recent route for this API key. It is
+    used when a session has no live cookie (first request of a new thread,
+    expired entry, or a client that changes its session key), so the request
+    still lands on the node that most likely holds the warm prefix cache.
+    """
+    _ensure_routes_loaded()
+    now = time.time()
+    with _route_lock:
+        bucket = _session_bucket(api_key, session_key)
         entry = _route_jar.get(bucket)
-        if not entry:
-            return None
-        value, expires = entry
-        if expires <= now:
+        if entry:
+            if entry[1] > now:
+                return entry[0], "session"
             _route_jar.pop(bucket, None)
-            return None
-        return value
+        entry = _route_jar.get(_account_bucket(api_key))
+        if entry:
+            if entry[1] > now:
+                return entry[0], "account"
+            _route_jar.pop(_account_bucket(api_key), None)
+    return None, "none"
+
+
+def get_route_cookie(api_key: str, session_key: str) -> Optional[str]:
+    return resolve_route_cookie(api_key, session_key)[0]
 
 
 def store_route_cookie(api_key: str, session_key: str,
-                       set_cookie_headers: list[str]) -> None:
+                       set_cookie_headers: list[str]) -> Optional[str]:
+    """Store a gateway-issued route cookie for the session and the account."""
     for header in set_cookie_headers or []:
         value, expires = _parse_route_cookie(header)
         if not value:
             continue
         bucket = _session_bucket(api_key, session_key)
+        account = _account_bucket(api_key)
         with _route_lock:
             if len(_route_jar) >= _MAX_ROUTE_SESSIONS and bucket not in _route_jar:
                 # Drop the expiry-nearest entries to keep the jar bounded.
                 for stale in sorted(_route_jar, key=lambda k: _route_jar[k][1])[:16]:
                     _route_jar.pop(stale, None)
             _route_jar[bucket] = (value, expires)
-        return
+            _route_jar[account] = (value, expires)
+        _save_routes()
+        return value
+    return None
+
+
+_sig_lock = threading.Lock()
+_last_sig: dict[str, tuple[str, str, list[str]]] = {}
+_MAX_SIG_SESSIONS = 64
+
+
+def _payload_sig(payload: dict) -> tuple[str, str, list[str]]:
+    """Cheap structural fingerprint of an upstream Chat payload (for cache-miss triage)."""
+    msgs = payload.get("messages") or []
+    # Only the leading hoisted system prompt counts as the fixed prefix; any
+    # in-place system notes later in the history are tracked as messages.
+    sys_msgs = [msgs[0]] if msgs and isinstance(msgs[0], dict) \
+        and msgs[0].get("role") == "system" else []
+    sys_h = hashlib.sha256(json.dumps(sys_msgs, sort_keys=True, ensure_ascii=False)
+                           .encode("utf-8")).hexdigest()[:8]
+    tools_h = hashlib.sha256(json.dumps(payload.get("tools") or [], sort_keys=True,
+                                        ensure_ascii=False).encode("utf-8")).hexdigest()[:8]
+    msg_h = [hashlib.sha256(json.dumps(m, sort_keys=True, ensure_ascii=False)
+                            .encode("utf-8")).hexdigest()[:12] for m in msgs]
+    return sys_h, tools_h, msg_h
+
+
+def _prefix_annotation(payload: dict, session_key: str) -> str:
+    """Describe how this payload's prefix relates to the previous one for the same session.
+
+    same+N   previous messages are an intact prefix (N new messages appended)
+    diff@N   system and tools match, message history diverges at index N
+    sys_changed / tools_changed  the fixed prefix itself changed
+    new      first request seen for this session
+    """
+    sig = _payload_sig(payload)
+    key = session_key or "default"
+    with _sig_lock:
+        prev = _last_sig.get(key)
+        _last_sig[key] = sig
+        if len(_last_sig) > _MAX_SIG_SESSIONS:
+            for stale in list(_last_sig)[:16]:
+                if stale != key:
+                    _last_sig.pop(stale, None)
+    if prev is None:
+        return "new"
+    p_sys, p_tools, p_msgs = prev
+    if sig[0] != p_sys:
+        return "sys_changed"
+    if sig[1] != p_tools:
+        return "tools_changed"
+    shared = 0
+    for a, b in zip(p_msgs, sig[2]):
+        if a != b:
+            break
+        shared += 1
+    if shared == len(p_msgs):
+        return f"same+{len(sig[2]) - len(p_msgs)}"
+    return f"diff@{shared}"
 
 
 def is_channel_block(exc: "UpstreamError") -> bool:
@@ -173,9 +304,14 @@ class UpstreamStream:
             "Accept": "text/event-stream",
             "Connection": "close",
         }
-        route_cookie = get_route_cookie(key, session_key)
+        route_cookie, route_source = resolve_route_cookie(key, session_key)
         if route_cookie:
             headers["Cookie"] = f"{ROUTE_COOKIE}={route_cookie}"
+        prefix = _prefix_annotation(payload, session_key)
+        log(f"upstream request model={payload.get('model')} "
+            f"messages={len(payload.get('messages') or [])} "
+            f"tools={len(payload.get('tools') or [])} route={route_source} "
+            f"prefix={prefix}")
         self.conn = conn
         self.resp = None
         try:
@@ -216,7 +352,13 @@ class UpstreamStream:
             set_cookies = resp.headers.get_all("Set-Cookie") or []
         except Exception:
             set_cookies = []
-        store_route_cookie(key, session_key, list(set_cookies))
+        stored = store_route_cookie(key, session_key, list(set_cookies))
+        if stored and stored != route_cookie:
+            if route_cookie:
+                log(f"upstream route switched route={stored[:8]} "
+                    f"previous={route_source}", "WARN")
+            else:
+                log(f"upstream route assigned route={stored[:8]}")
 
     def __iter__(self) -> Iterator[dict]:
         saw_done = False
@@ -275,7 +417,4 @@ class UpstreamStream:
 
 def open_stream(payload: dict, timeout: int = 300,
                 session_key: str = "default") -> UpstreamStream:
-    log(f"upstream request model={payload.get('model')} "
-        f"messages={len(payload.get('messages') or [])} "
-        f"tools={len(payload.get('tools') or [])}")
     return UpstreamStream(payload, timeout=timeout, session_key=session_key)

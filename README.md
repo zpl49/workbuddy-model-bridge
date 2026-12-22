@@ -54,6 +54,8 @@ workbuddy-model-bridge/
 │   ├── models.py      models.json + product.json model catalogue
 │   ├── credentials.py API key storage
 │   ├── stats.py       Request records and persisted statistics
+│   ├── quota.py       Account credit balance tracker + chart series builder
+│   ├── quota_history.py Per-request usage history sync (web session API)
 │   ├── registry.py    Port registry
 │   ├── diagnose.py    End-to-end self-check
 │   └── util.py        Logging and helpers
@@ -133,6 +135,12 @@ Codex keeps its own agent capabilities (shell tool, apply_patch, approvals, plan
 | DELETE | `/api/key` | Delete the saved key (warns if an environment variable still provides one) |
 | POST | `/api/diagnose` | End-to-end self-check: credentials -> model source -> real upstream call |
 | GET | `/stats` | Usage summary, per-model breakdown, latest 500 request records |
+| GET | `/api/quota?range=1h\|6h\|24h\|7d\|30d\|cycle\|all` | Quota snapshot: live balance, burn/ETA metrics, chart series (admin history or ledger fallback) |
+| POST | `/api/quota/refresh` | Poll the live balance immediately, kick history sync, return a fresh snapshot |
+| GET | `/api/quota/history` | Per-request history sync status (row count, coverage, cookie/auth state, last error) |
+| POST | `/api/quota/history/sync?full=1` | Sync per-request usage history now (`full=1` re-scans from the earliest backend date) |
+| POST | `/api/quota/auth` | Body `{"cookie": "session=...; session_2=..."}`: validate, store and run a full backfill |
+| POST | `/api/quota/auth/import-chrome` | Import the workbuddy.cn session cookies from local Chrome (macOS) and backfill |
 
 ## Protocol translation
 
@@ -140,8 +148,8 @@ Codex keeps its own agent capabilities (shell tool, apply_patch, approvals, plan
 
 | Client input (`/v1/responses`) | Upstream Chat Completions |
 |---|---|
-| `instructions` and `developer` / `system` messages | Single leading `system` message |
-| `message` items (`user`, `assistant`, `developer`) | `messages` with the same roles; `developer` becomes `system` |
+| `instructions` and leading `developer` / `system` messages | Single leading `system` message |
+| `message` items (`user`, `assistant`, `developer`) | `messages` with the same roles; `developer` becomes `system`. Developer/system notes that appear after conversation content stay in place (as `system`) instead of being hoisted, because Codex injects dynamic `<command_sessions>` state mid-conversation and hoisting it would change the first message and invalidate the whole prefix cache |
 | `input_text` / `output_text` parts | Plain text content |
 | `input_image` parts | `image_url` content parts (forwarded as-is; depends on model vision support) |
 | `function_call` items | `assistant.tool_calls` (merged with the preceding assistant message) |
@@ -202,7 +210,54 @@ Every response includes a `workbuddy_bridge` object:
 
 WorkBuddy caches prefixes per gateway node and reports hits in `prompt_cache_hit_tokens` / `prompt_tokens_details.cached_tokens`, while `cache_read_input_tokens` stays 0. The bridge takes the largest populated counter, so `usage`, `workbuddy_bridge.cache_hit_rate_pct`, `/stats` and the GUI show the real hit rate.
 
-The gateway also returns a `tgw_l7_route` affinity cookie. The bridge keeps a small per-session cookie jar keyed by the API key hash and the client's `prompt_cache_key` (falling back to `user` or `default`), echoes that cookie on later requests, and therefore keeps a conversation on the same gateway node so its node-local prefix cache stays warm. Without it, requests bounce between nodes and periodically pay full uncached prompt price.
+The gateway also returns a `tgw_l7_route` affinity cookie (60-minute expiry). The bridge keeps a small per-session cookie jar keyed by the API key hash and the client's `prompt_cache_key` (falling back to `user` or `default`), echoes that cookie on later requests, and therefore keeps a conversation on the same gateway node so its node-local prefix cache stays warm. Without it, requests bounce between nodes and periodically pay full uncached prompt price.
+
+Two extra safeguards keep affinity across common gaps:
+
+- **Account fallback**: when a session has no live cookie (first request of a new thread, expired entry, or a client that changes its session key), the bridge reuses the most recent route for the same API key instead of sending no cookie. The request still lands on the node that most likely holds the warm prefix.
+- **Persistence**: the jar is written to `state/routes.json` (mode 600, gitignored) and reloaded on startup, so restarting the bridge does not drop node affinity.
+
+Each upstream request logs `route=session|account|none`; a gateway-issued route change logs `upstream route switched` (or `assigned`), which makes cache-miss causes visible in `state/bridge.log`.
+
+Every upstream request also logs `prefix=new|same+N|diff@N|sys_changed|tools_changed`, the structural relation to the previous payload of the same session. A low-cache request whose `prefix` is `same+N` cannot be explained by a prompt change and points at gateway-side cache routing; `diff@N`, `sys_changed` or `tools_changed` names the prompt position that invalidated the prefix.
+
+## Account quota card
+
+The first card of the admin GUI shows the live account credit balance, the full per-request deduction history still present in the WorkBuddy backend, and derived burn-rate / ETA metrics.
+
+### Data sources
+
+1. **Live balance (API Key)** — the same figure as the WorkBuddy usage page, read with the API Key the bridge already holds:
+
+```
+POST https://www.workbuddy.cn/v2/billing/meter/get-enterprise-user-usage
+Authorization: Bearer <WorkBuddy API Key>
+{}  ->  {"code":0,"data":{"credit":2882.3,"limitNum":4000,
+         "cycleStartTime":"2026-12-16 00:00:00","cycleEndTime":"2027-01-15 23:59:59",
+         "cycleResetTime":"2027-01-16 00:00:00"}}
+```
+
+   `credit` is the credits consumed in the current billing cycle and `limitNum` is the cycle allowance; remaining balance is `limitNum - credit` (negative `limitNum` means unlimited). The poller runs every 5 seconds while idle and every 1 second while a bridge request is in flight or within 20 seconds after it finishes. Every observed change is appended to `state/quota-samples.jsonl`.
+
+2. **Full per-request history (web session)** — the usage page API `POST https://www.workbuddy.cn/billing/meter/get-user-request-usage` lists every request still kept by the backend (`requestId`, `credit`, `model`, `client`, `requestTime`, ...). It is authenticated by the workbuddy.cn web session, not by the API Key; both `session` and `session_2` cookies from the same browser are required.
+   - **Cookie sources** (in order): `state/quota-auth.json` (mode 600) → on macOS, the local Chrome profile (`Chrome Safe Storage` Keychain key, AES-128-CBC v10 cookies, host-hash prefix stripped), used when no cookie is stored or the stored cookie gets HTTP 401 → a Cookie header pasted in the card's `后台登录态` dialog.
+   - **Backfill**: the usage page allows selecting dates from 2025-12-01, so the first sync scans 31-day windows from 2025-12-01 to now with `version: 2`, `pageSize: 1000`, `timezone: Asia/Shanghai` and `pageToken` pagination, deduplicating by `requestId`. Rows are stored in `state/quota-history.jsonl`; sync state in `state/quota-history.meta.json`. Previously fetched rows are kept even if the backend later drops them, so the local history is a superset of what remains in the admin backend.
+   - **Sync cadence**: a full rescan runs on first start and every 6 hours; an incremental sync runs every 60 seconds over `cursor - 24h .. now` to pick up rows that are listed late (admin usage rows trail the live balance by up to a few minutes). `同步历史` forces a full rescan.
+   - Cookies are stored with mode 600, sent only to `www.workbuddy.cn`, and never logged or exposed by any API response.
+3. **Fallback**: without a usable web session the card plots the live ledger only (from the first poll after the bridge started) and states this in the footer.
+
+### Chart axes and balance model
+
+- **X axis** always spans the entire selected time range: `now - window .. now` for 1h / 6h / 24h / 7d / 30d, `cycle start .. now` for `本计费周期`, and `first available record .. now` for `全部记录`. It is never shrunk to the span that happens to contain data.
+- **Y axis (余额)** starts at 0 and its top is the historical maximum balance (`y_max`, normally the cycle allowance). Balance is drawn as a step line at per-request timestamps from the backend history (second granularity), not at the 5-second poll grid.
+- **Balance model**: within a billing cycle, `balance = cycle allowance - cumulative credits of requests in that cycle`; at every cycle boundary (day-of-month anchor taken from the live `cycleStartTime`) the balance returns to the allowance. The history API has no per-cycle allowance records, so historical cycles use the current cycle's `limitNum`; this assumption is stated in the card footer.
+- **Live tail**: the newest point is the live balance. Credits not yet listed by the usage API (`live credit - listed cycle credits`) are drawn as the final drop at "now" and are added to every burn-rate window.
+- **Views**: `余额` (step line, full range, 0-based), `单次扣减` (one bar per request from the history rows; dense ranges aggregate requests per pixel column), `消耗速率` (rolling credits/hour with a range-dependent window: 5m / 15m / 1h / 6h / 12h).
+- **Ranges**: 1h, 6h, 24h, 7d, 30d, current billing cycle, all records. The range selector is a server query parameter; the view switch is client-side.
+- **Tiles**: current balance and usage percentage; cycle usage with dates and cycle-average rate; burn rate (1-hour window preferred, otherwise 15-minute / 6-hour, with 15m/1h/6h detail); estimated time to exhaustion from the 1-hour rate, shown as `本周期不会耗尽` when the projection crosses the next cycle reset. Burn and ETA are computed from the per-request rows when history is available and from the live ledger otherwise.
+- **Auto refresh**: the GUI fetches `/api/quota` every 5 seconds in the same tick as `/stats`; `立即刷新` polls the live balance immediately and kicks history sync. No page reload is needed after syncing.
+- If the API Key is missing or rejected, the card keeps the last good data and shows the error state instead of failing the bridge.
+- Overrides: `WORKBUDDY_QUOTA_URL`, `WORKBUDDY_BRIDGE_QUOTA_STATE`, `WORKBUDDY_BRIDGE_QUOTA_HISTORY`, `WORKBUDDY_BRIDGE_QUOTA_AUTH`, `WORKBUDDY_QUOTA_HISTORY_URL`, `WORKBUDDY_QUOTA_EARLIEST`, `WORKBUDDY_QUOTA_CHROME_IMPORT=0` (disable automatic Chrome cookie import).
 
 ## Prompt filter workaround
 
@@ -217,7 +272,7 @@ This affects only the system message text forwarded upstream; Codex still receiv
 
 ## Privacy
 
-- The bridge does not store or log conversation content. `state/stats.json` holds only usage metadata (tokens, cache reads, credits, timings, model, finish reason, upstream request id).
+- The bridge does not store or log conversation content. `state/stats.json` holds only usage metadata (tokens, cache reads, credits, timings, model, finish reason, upstream request id). `state/quota-samples.jsonl` holds only account balance samples (timestamp, consumed credits, cycle limit, cycle start) from the WorkBuddy metering endpoint. `state/quota-history.jsonl` holds per-request usage metadata from the account usage API (request id, timestamp, credits, model name) and `state/quota-auth.json` (mode 600) holds the workbuddy.cn session cookies used for that API; cookies are never logged. Both files live under the git-ignored `state/` directory.
 - No WorkBuddy CLI process, tools, or telemetry agents are launched by the bridge. WorkBuddy is called only as a model inference endpoint: the request body is sent to `https://www.workbuddy.cn/v2/chat/completions` exactly as any API provider receives it, and credit consumption is recorded by WorkBuddy.
 - The standalone WorkBuddy desktop app manages its own client behavior; this bridge is not involved in it.
 

@@ -85,6 +85,7 @@ The admin GUI opens automatically after startup. If it does not, open the GUI UR
 
 ### What the admin GUI provides
 
+- **Account quota (top card)**: live account credit balance (API Key) combined with the full per-request deduction history from the workbuddy.cn usage page (web session cookies `session` + `session_2`, stored in `state/quota-auth.json`, imported from Chrome automatically on macOS or pasted in `后台登录态`). The x axis always spans the whole selected range (1h / 6h / 24h / 7d / 30d / current cycle / all records); the y axis of the balance view starts at 0 and tops out at the historical maximum balance. Views: `余额` (step line at per-request timestamps), `单次扣减` (per-request bars), `消耗速率` (rolling credits/hour). Tiles: current balance, cycle usage and average rate, burn rate, ETA (`本周期不会耗尽` when the projection crosses the cycle reset). Auto refresh every 5 seconds; `立即刷新` polls live balance now; `同步历史` forces a full history rescan.
 - **Connection info**: Base URL, Chat/Responses endpoints, default client API key (`local-bridge`), protocol, and the upstream model endpoint, each with one-click copy for CC Switch.
 - **Credentials**: paste and save the WorkBuddy API Key to `state/api-key.txt` (mode 600); show/hide; delete/unbind. If the key comes from an environment variable, the GUI warns that the environment variable still takes precedence.
 - **End-to-end self-check**: checks API key -> model source -> current exposed model -> real upstream call. All green means the bridge is equivalent to a working API provider.
@@ -253,6 +254,7 @@ After saving, refresh the model list in CC Switch to see new models.
 
 - Live: `curl --noproxy '*' -s http://127.0.0.1:15723/stats`
 - Persisted: `state/stats.json` (usage metadata only; prompt/reply content is never stored)
+- Account balance: `curl --noproxy '*' -s 'http://127.0.0.1:15723/api/quota?range=1h'` or `POST /api/quota/refresh` for an immediate poll; live ledger in `state/quota-samples.jsonl`, per-request history in `state/quota-history.jsonl`; history status via `GET /api/quota/history`, manual full rescan via `POST /api/quota/history/sync?full=1`
 - WorkBuddy account console: authoritative credit/quota view
 
 ### Prompt filter messages
@@ -307,7 +309,7 @@ WORKBUDDY_BRIDGE_RETRIES=4 ./start.sh
 - **Privacy**: the bridge stores only usage metadata and never logs prompts or replies; inference requests are sent to WorkBuddy as with any API provider.
 - **Stateless Responses**: `previous_response_id` is rejected (HTTP 400); send the full input history each turn.
 - **Stream integrity**: truncated or empty upstream streams end with `response.failed`, never a false `response.completed`.
-- **Cache affinity**: a per-session `tgw_l7_route` cookie keeps prefix cache hits stable; changing reasoning effort or the system prefix can still reset the cache.
+- **Cache affinity**: a per-session `tgw_l7_route` cookie keeps prefix cache hits stable, with account-level fallback for new threads and persistence across restarts (`state/routes.json`); changing reasoning effort or the system prefix can still reset the cache. `route=session|account|none` in the log shows which cookie was sent.
 - **Listener scope**: the API is unauthenticated and intended for `127.0.0.1` only.
 
 ---
