@@ -112,6 +112,17 @@ select { background: var(--card2); border: 1px solid var(--bd); color: var(--fg)
 .qauth-dlg h3 { margin: 0 0 8px; font-size: 14px; }
 .qauth-dlg .tip { margin: 0 0 10px; line-height: 1.6; }
 .qauth-dlg code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; background: var(--card2); padding: 1px 4px; border-radius: 4px; }
+.qauth-dlg .src-list { list-style: none; margin: 0 0 6px; padding: 0; display: grid; gap: 6px; }
+.qauth-dlg .src-list li { display: flex; gap: 8px; align-items: baseline; background: var(--card2); border: 1px solid var(--bd); border-radius: 8px; padding: 7px 10px; font-size: 12px; }
+.qauth-dlg .src-list li b { min-width: 120px; font-weight: 600; }
+.qauth-dlg .src-list li span { color: var(--mut); flex: 1; }
+.qauth-dlg .src-list li.ok span { color: var(--acc); }
+.qauth-dlg .src-list li.warn span { color: var(--warn); }
+.qauth-dlg .src-list li.err span { color: var(--err); }
+.qauth-dlg .src-list li.loading { color: var(--mut); }
+.qauth-dlg .qauth-adv { margin-top: 12px; border-top: 1px solid var(--bd); padding-top: 10px; }
+.qauth-dlg .qauth-adv summary { cursor: pointer; color: var(--mut); font-size: 12px; }
+.qauth-dlg .qauth-adv .tip { margin-top: 8px; }
 .qauth-dlg textarea { width: 100%; background: var(--card2); border: 1px solid var(--bd); border-radius: 6px; color: var(--fg); padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; resize: vertical; }
 .quota-card .stat .tile small { white-space: normal; }
 /* ---- merged quota + usage card ---- */
@@ -151,3 +162,10 @@ select { background: var(--card2); border: 1px solid var(--bd); color: var(--fg)
 .usage-table .hit-good { color: var(--acc); }
 .usage-table .hit-mid { color: var(--warn); }
 .usage-table .hit-low { color: var(--err); }
+.usage-table td.acc-input { max-width: 300px; overflow: hidden; text-overflow: ellipsis; }
+.accbox { margin: 0; padding: 8px 10px; background: var(--card); border: 1px solid var(--bd); border-radius: 6px; color: var(--fg); font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+
+/* ---- usage tabs (account data / local records) ---- */
+[hidden] { display: none !important; }
+.usage-head #astatsmeta, .usage-head #statsmeta { font-size: 11px; }
+.usage-head .seg { margin-left: 2px; }

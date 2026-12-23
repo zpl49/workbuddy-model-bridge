@@ -41,6 +41,10 @@ find_python() {
 
   # 3. Common absolute locations (no PATH needed)
   for _cand in \
+    /Applications/WorkBuddy.app/Contents/Resources/vendor/python/bin/python3 \
+    "$HOME/Applications/WorkBuddy.app/Contents/Resources/vendor/python/bin/python3" \
+    "$HOME/.local/share/WorkBuddy/resources/vendor/python/bin/python3" \
+    /usr/local/share/WorkBuddy/resources/vendor/python/bin/python3 \
     /opt/homebrew/bin/python3 \
     /usr/local/bin/python3 \
     /usr/bin/python3 \

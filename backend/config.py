@@ -18,7 +18,7 @@ IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 
 # Bump when frontend assets change; used as a cache-busting key.
-GUI_BUILD = "20261223j"
+GUI_BUILD = "20261223p"
 
 REGISTRY_FILE = Path(os.environ.get("WORKBUDDY_BRIDGE_REGISTRY", str(STATE_DIR / "bridge.json")))
 STATS_FILE = Path(os.environ.get("WORKBUDDY_BRIDGE_STATE", str(STATE_DIR / "stats.json")))
@@ -54,6 +54,22 @@ QUOTA_POLL_S = 5.0
 QUOTA_FAST_POLL_S = 1.0
 QUOTA_FAST_WINDOW_S = 20.0
 
+# Hy4 Flash free quota. Only reported inside the `usage.quota` object of a
+# `hy4flash-free` chat response, so the bridge caches the last sample and
+# refreshes it with a minimal 1-token probe request.
+FREE_QUOTA_FILE = Path(os.environ.get(
+    "WORKBUDDY_BRIDGE_FREE_QUOTA", str(STATE_DIR / "free-quota.json")))
+FREE_QUOTA_MODEL = os.environ.get("WORKBUDDY_FREE_QUOTA_MODEL", "hy4flash-free")
+FREE_QUOTA_ENABLED = os.environ.get("WORKBUDDY_FREE_QUOTA_PROBE", "1") != "0"
+# Retry cadence when no sample is cached yet (and fallback TTL when the
+# upstream omits reset_at). Probes are event-driven otherwise: only when there
+# is no sample or right after reset_at, so they do not add noise to the
+# account request history.
+FREE_QUOTA_PROBE_INTERVAL_S = float(os.environ.get("WORKBUDDY_FREE_QUOTA_INTERVAL", "900"))
+FREE_QUOTA_TTL_S = float(os.environ.get("WORKBUDDY_FREE_QUOTA_TTL", "600"))
+# Never probe more often than this, whatever triggered it.
+FREE_QUOTA_MIN_GAP_S = float(os.environ.get("WORKBUDDY_FREE_QUOTA_MIN_GAP", "60"))
+
 # Per-request usage history from the workbuddy.cn account usage page API.
 # The live endpoint above only returns current-cycle totals; the usage page
 # exposes every request with its credit cost and timestamp, authenticated by
@@ -71,9 +87,15 @@ QUOTA_HISTORY_EARLIEST = os.environ.get("WORKBUDDY_QUOTA_EARLIEST", "2025-12-01"
 QUOTA_HISTORY_SYNC_S = 60.0
 QUOTA_HISTORY_FULL_S = 6 * 3600.0
 QUOTA_HISTORY_OVERLAP_S = 24 * 3600.0
-# On macOS, import the web session cookie from the local Chrome profile so
-# history keeps working without manual copy/paste (set to 0 to disable).
+# Auto-detect the web session cookie from local login state (WorkBuddy desktop
+# app, Chrome/Edge/Brave/Chromium, Firefox) so history sync needs no manual
+# copy/paste. Set to 0 to disable local sniffing.
 QUOTA_CHROME_IMPORT = os.environ.get("WORKBUDDY_QUOTA_CHROME_IMPORT", "1") != "0"
+# Dedicated browser profile used for the one-time login window.
+LOGIN_BROWSER_DIR = Path(os.environ.get(
+    "WORKBUDDY_BRIDGE_LOGIN_BROWSER", str(STATE_DIR / "login-browser")))
+# How long the login window waits for the user to finish logging in.
+LOGIN_BROWSER_TIMEOUT_S = float(os.environ.get("WORKBUDDY_BRIDGE_LOGIN_TIMEOUT", "300"))
 
 # Fallback used only when models.json is missing.
 DEFAULT_MODELS = [
@@ -102,8 +124,10 @@ def product_json_from_install_dir(install_dir: Path) -> list[Path]:
     versions_dir = install_dir / "versions"
     if versions_dir.is_dir():
         try:
+            # Skip hidden staging/cleanup dirs such as `.5.13.1.gc-deleting`.
             versions = sorted(
-                (d for d in versions_dir.iterdir() if d.is_dir()),
+                (d for d in versions_dir.iterdir()
+                 if d.is_dir() and not d.name.startswith(".")),
                 key=lambda d: _version_key(d.name), reverse=True)
         except OSError:
             versions = []

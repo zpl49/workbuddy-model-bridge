@@ -209,7 +209,50 @@ function kv(k, v) {
     + esc(v == null || v === '' ? '—' : String(v)) + '</span></div>';
 }
 
+// Account data tab: tiles + per-model table built from the synced account
+// ledger (workbuddy.cn usage API), independent of local bridge traffic.
+function renderAccountStats(d) {
+  const syncVal = d.synced_at ? fmtClock(d.synced_at) : '—';
+  const syncSub = d.sync_error
+    ? '同步失败：' + String(d.sync_error).slice(0, 40)
+    : ('最新一笔 ' + (d.last_ts ? fmtClock(d.last_ts) : '—'));
+  const mainClient = (d.by_client && d.by_client[0]) ? d.by_client[0].client : '—';
+  $('astatsbox').innerHTML =
+      tile('请求总数', fmtInt(d.total_requests), '账户记录 ' + fmtInt(d.total_requests) + ' 条')
+    + tile('Credits', fmtQ(d.total_credits), '平均 ' + fmtQ(d.avg_credit) + ' / 次')
+    + tile('单次峰值', d.max_credit ? fmtQ(d.max_credit) : '—', d.max_credit_model || '—')
+    + tile('单次均值', fmtQ(d.avg_credit), 'Credits / 次')
+    + tile('活跃模型', fmtInt(d.model_count), '主要客户端 ' + mainClient)
+    + tile('同步', syncVal, syncSub);
+  const rows = d.by_model || [];
+  $('amodelstats').innerHTML = rows.length ? rows.map((m) =>
+      '<tr>'
+      + '<td class="mono">' + esc(m.model) + '</td>'
+      + '<td class="num">' + fmtInt(m.requests) + '</td>'
+      + '<td class="num">' + fmtQ(m.credits) + '</td>'
+      + '<td class="num">' + (m.share_pct || 0).toFixed(1) + '%</td>'
+      + '<td class="num">' + fmtQ(m.avg_credit) + '</td>'
+      + '<td class="num">' + esc(fmtFull(m.last_ts)) + '</td>'
+      + '</tr>').join('')
+    : '<tr><td colspan="6" class="empty">该时间范围内没有账户记录</td></tr>';
+  $('astatsmeta').textContent = '账户数据 · 同步于 ' + fmtClock(d.synced_at)
+    + (d.truncated ? ' · 明细展示最近 ' + fmtInt((d.recent || []).length) + ' 条' : '');
+  renderAccountLogs();
+}
+
+function renderAccountPlaceholder(msg) {
+  $('astatsbox').innerHTML = tile('账户数据', '未连接', msg || '点击「后台登录态 · 自动」检测本地登录态');
+  $('amodelstats').innerHTML = '<tr><td colspan="6" class="empty">'
+    + esc(msg || '未连接账户历史') + '</td></tr>';
+  $('astatsmeta').textContent = '';
+  renderAccountLogs();
+}
+
+// Local records tab: tiles + per-model table + request log from the bridge's
+// own request archive.
 function renderStats(d) {
+  const acc = d && d.account;
+  if (acc) renderAccountStats(acc); else renderAccountPlaceholder();
   const agg = d.aggregate_usage || {};
   const recent = d.recent || [];
   const totalTok = (agg.input_tokens || 0) + (agg.output_tokens || 0);
@@ -236,7 +279,7 @@ function renderStats(d) {
       + '<td class="num">' + fmtMs(m.avg_latency_ms) + '</td>'
       + '</tr>').join('')
     : '<tr><td colspan="10" class="empty">暂无数据</td></tr>';
-  $('statsmeta').textContent = '更新 ' + fmtClock(new Date().toISOString());
+  $('statsmeta').textContent = '本地记录 · 更新 ' + fmtClock(new Date().toISOString());
   if (QUOTA) renderQuotaTiles(QUOTA);
 }
 
@@ -373,6 +416,115 @@ function renderLogCols() {
 
 function setLogPage(p) { LOG_PAGE = Math.max(1, Number(p) || 1); renderLogs(); }
 function logPage(delta) { setLogPage(LOG_PAGE + delta); }
+
+const ALOG_PAGE_SIZE = 20;
+let ALOG_PAGE = 1;
+const AEXPANDED = new Set();
+
+const ACC_LOG_COLS = [
+  { key: 'ts', label: '时间', cls: 'mono', cell: (r) => esc(fmtFull(r.ts)) },
+  { key: 'model', label: '模型', cls: 'mono', cell: (r) => esc(r.model || '—') },
+  { key: 'client', label: '客户端', cls: '', cell: (r) => esc(r.client || r.app || '—') },
+  { key: 'credits', label: 'Credits', cls: 'num', cell: (r) => esc(fmtQ(r.credit)) },
+  { key: 'input', label: '输入摘要', cls: 'acc-input', cell: (r) => esc(r.input || '—') },
+  { key: 'request_id', label: '请求 ID', cls: 'mono', cell: (r) => esc(r.request_id || '—') },
+];
+
+function accDetailHtml(r) {
+  let html = '<div class="detail-grid">'
+    + kv('时间', fmtFull(r.ts))
+    + kv('模型', r.model)
+    + kv('客户端', r.client || r.app)
+    + kv('应用类型', r.app)
+    + kv('用途', r.purpose)
+    + kv('Credits', fmtQ(r.credit))
+    + kv('请求 ID', r.request_id)
+    + '</div>';
+  if (r.input) {
+    html += '<div class="detail-block"><h4>输入摘要（账户接口返回）</h4>'
+      + '<pre class="accbox">' + esc(r.input) + '</pre></div>';
+  }
+  return html;
+}
+
+function setALogPage(p) { ALOG_PAGE = Math.max(1, Number(p) || 0); renderAccountLogs(); }
+function aLogPage(delta) { setALogPage(ALOG_PAGE + delta); }
+function toggleALog(id) {
+  if (!id) return;
+  if (AEXPANDED.has(id)) AEXPANDED.delete(id); else AEXPANDED.add(id);
+  renderAccountLogs();
+}
+
+function renderAccountLogs() {
+  const acc = (LAST_STATS && LAST_STATS.account) || null;
+  const head = $('aloghead');
+  if (!acc) {
+    if (head) head.innerHTML = ACC_LOG_COLS.map((c) => '<th class="' + c.cls + '">' + esc(c.label) + '</th>').join('') + '<th class="arrow"></th>';
+    $('alogbody').innerHTML = '<tr><td colspan="7" class="empty">未连接账户历史</td></tr>';
+    $('alognote').textContent = '';
+    $('alogpage').textContent = '1 / 1';
+    $('alogprev').disabled = true;
+    $('alognext').disabled = true;
+    return;
+  }
+  if (head) {
+    head.innerHTML = ACC_LOG_COLS.map((c) => '<th class="' + c.cls + '">' + esc(c.label) + '</th>').join('')
+      + '<th class="arrow"></th>';
+  }
+  const list = (acc.recent || []).slice().reverse();
+  const q = (($('alogsearch') || {}).value || '').trim().toLowerCase();
+  const filtered = list.filter((r) => {
+    if (!q) return true;
+    return [r.request_id, r.model, r.client, r.input, r.app, r.purpose]
+      .some((v) => String(v || '').toLowerCase().includes(q));
+  });
+  const pages = Math.max(1, Math.ceil(filtered.length / ALOG_PAGE_SIZE));
+  if (ALOG_PAGE > pages) ALOG_PAGE = pages;
+  const start = (ALOG_PAGE - 1) * ALOG_PAGE_SIZE;
+  const rows = filtered.slice(start, start + ALOG_PAGE_SIZE);
+  const span = ACC_LOG_COLS.length + 1;
+  $('alogbody').innerHTML = rows.length ? rows.map((r) => {
+    const id = 'acc:' + String(r.request_id || '') + ':' + String(r.ts || '');
+    const open = AEXPANDED.has(id);
+    let html = '<tr class="log-row" data-id="' + esc(id) + '" onclick="toggleALog(this.dataset.id)">'
+      + ACC_LOG_COLS.map((c) => '<td class="' + c.cls + '">' + c.cell(r) + '</td>').join('')
+      + '<td class="arrow">' + (open ? '▾' : '▸') + '</td></tr>';
+    if (open) html += '<tr class="log-detail"><td colspan="' + span + '">' + accDetailHtml(r) + '</td></tr>';
+    return html;
+  }).join('') : '<tr><td colspan="' + span + '" class="empty">无匹配记录</td></tr>';
+  const total = acc.recent_total != null ? acc.recent_total : list.length;
+  $('alognote').textContent = '共 ' + fmtInt(total) + ' 条账户记录'
+    + (acc.truncated ? '（明细展示最近 ' + fmtInt(list.length) + ' 条，可搜索）' : '')
+    + ' · 点击记录查看详情';
+  $('alogpage').textContent = ALOG_PAGE + ' / ' + pages;
+  $('alogprev').disabled = ALOG_PAGE <= 1;
+  $('alognext').disabled = ALOG_PAGE >= pages;
+}
+
+let USAGE_TAB = 'account';
+function setUsageTab(tab) {
+  USAGE_TAB = tab === 'local' ? 'local' : 'account';
+  try { localStorage.setItem('wb_usage_tab', USAGE_TAB); } catch (e) {}
+  const tabsEl = $('usagetabs');
+  if (tabsEl) {
+    [...tabsEl.querySelectorAll('button')].forEach((b) => {
+      b.classList.toggle('on', b.dataset.tab === USAGE_TAB);
+    });
+  }
+  const pa = $('usagepanel-account'), pl = $('usagepanel-local');
+  if (pa) pa.hidden = USAGE_TAB !== 'account';
+  if (pl) pl.hidden = USAGE_TAB !== 'local';
+  const am = $('astatsmeta'), sm = $('statsmeta');
+  if (am) am.hidden = USAGE_TAB !== 'account';
+  if (sm) sm.hidden = USAGE_TAB !== 'local';
+  if (USAGE_TAB === 'account') renderAccountLogs(); else renderLogs();
+}
+
+function toggleLog(id) {
+  if (!id) return;
+  if (EXPANDED.has(id)) EXPANDED.delete(id); else EXPANDED.add(id);
+  renderLogs();
+}
 
 function renderLogs() {
   if (!LAST_STATS) return;
@@ -624,17 +776,22 @@ function comboBalanceTile(d) {
       ? '已用 ' + d.used_pct.toFixed(1) + '%'
       : '额度 ' + fmtQ(d.limit, 0);
   }
-  const fq = (LAST_STATS && LAST_STATS.free_quota) || {};
-  let freeVal = '—', freeSub = '等待请求采样';
+  const fq = (LAST_STATS && LAST_STATS.free_quota) || (QUOTA && QUOTA.free_quota) || {};
+  const fqm = (LAST_STATS && LAST_STATS.free_quota_meta) || (QUOTA && QUOTA.free_quota_meta) || {};
+  let freeVal = '—', freeSub = '等待首次同步';
   if (fq.percent != null) {
     const used = Math.max(0, Math.min(100, Number(fq.percent) || 0));
     const left = 100 - used;
-    const reset = fq.reset_at
-      ? (Number.isFinite(Number(fq.reset_at))
-        ? new Date(Number(fq.reset_at) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-        : String(fq.reset_at)) : '';
+    const hhmm = (v) => {
+      const t = Number(v);
+      return Number.isFinite(t) ? new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+    };
+    const reset = fq.reset_at ? (Number.isFinite(Number(fq.reset_at)) ? hhmm(fq.reset_at) : String(fq.reset_at)) : '';
     freeVal = left.toFixed(0) + '%';
     freeSub = '已用 ' + used.toFixed(0) + '%' + (reset ? ' · 重置 ' + reset : '');
+    if (fqm.sampled_at) freeSub += ' · 更新 ' + hhmm(fqm.sampled_at);
+  } else if (fqm.error) {
+    freeSub = '同步失败，重试中';
   }
   const half = (label, val, sub) => '<div class="combo-half"><span>' + esc(label)
     + '</span><b>' + esc(val) + '</b><small>' + esc(sub) + '</small></div>';
@@ -708,13 +865,24 @@ function renderQuota() {
     notes.push('后台历史 ' + h.row_count + ' 笔（' + fmtFull(h.earliest) + ' → ' + fmtFull(h.latest) + '）');
     if (sy.synced_at) notes.push('同步于 ' + fmtClock(sy.synced_at));
     if (sy.error) notes.push('同步失败：' + sy.error);
-    if (h.tail_extra > 0.5) notes.push('未入账明细 ' + fmtQ(h.tail_extra) + ' 计入实时点');
-    notes.push('余额 = 周期额度 − 周期内逐笔扣减' + (d.limit != null ? '（历史周期按当前额度 ' + fmtQ(d.limit, 0) + '）' : ''));
+    notes.push('余额按实时采样直接绘制（额度 − 已用，充值/额度调整按实际采样时刻上跳）');
   } else {
     notes.push('仅本机采样（' + (d.series_start ? fmtFull(d.series_start) + ' 起' : '等待首次采样') + '）');
-    if (sy.error) notes.push('后台历史不可用：' + sy.error);
-    else if (!sy.has_auth) notes.push('未连接后台历史，点「后台登录态」或「从 Chrome 读取」');
+    const lg = sy.login || {};
+    if (lg.state === 'waiting') notes.push('等待浏览器窗口登录 workbuddy.cn…');
+    else if (sy.error) notes.push('后台历史不可用：' + sy.error);
+    else if (!sy.has_auth) notes.push(QUOTA_AUTO_TRIED
+      ? '未连接后台历史，点「后台登录态 · 自动」检测本地登录态'
+      : '正在自动检测本地登录态…');
     notes.push('扣减粒度 ≤ ' + (d.fast_interval_s || 1) + 's（请求中）/ ' + (d.poll_interval_s || 5) + 's（空闲）');
+  }
+  const topups = h.topups || [];
+  if (topups.length) {
+    const tp = topups[topups.length - 1];
+    notes.push('额度调整 +' + fmtQ(tp.d, 0) + ' · ' + qFmtFull(tp.t));
+  }
+  if (h.balance_start && Number(h.balance_start ? Date.parse(h.balance_start) / 1000 : 0) > Number(h.x0 || 0) + 1) {
+    notes.push('余额采样自 ' + fmtFull(h.balance_start));
   }
   if (h.truncated) notes.push('数据点过多已抽稀');
   notes.push('自动刷新 5s');
@@ -752,7 +920,7 @@ function drawQuotaChart(d) {
     pts.push({ t: x0, v: isFinite(baseV) ? baseV : 0, k: 'base' });
     for (const p of (h.points || [])) {
       if (p.b == null || !isFinite(p.b) || p.t <= x0) continue;
-      pts.push({ t: p.t, v: p.b, k: p.k, c: p.c, m: p.m });
+      pts.push({ t: p.t, v: p.b, k: p.k, c: p.c, m: p.m, d: p.d, lim: p.lim });
     }
     let maxV = 0;
     for (const p of pts) if (p.v > maxV) maxV = p.v;
@@ -761,7 +929,7 @@ function drawQuotaChart(d) {
       if (!(yMax > 0)) yMax = Math.max(1, Number(d.limit) || 1);
       tickInfo = qBalanceTicks(yMax);
       yMax = tickInfo.ticks[tickInfo.ticks.length - 1];
-      title = '余额 (credits) · 满额 ' + fmtQ(h.y_max != null ? h.y_max : d.limit, 0);
+      title = '余额 (credits) · 当前额度 ' + fmtQ(h.allowance != null ? h.allowance : d.limit, 0);
     } else {
       title = '累计已用 (credits' + (d.unlimited ? ' · 额度不限' : '') + ')';
       if (!(maxV > 0) && !pts.some((p) => p.k !== 'base')) { fail('该时间范围内没有消耗记录'); return; }
@@ -862,6 +1030,12 @@ function drawQuotaChart(d) {
     const area = dl + 'L' + xr + ',' + bottom.toFixed(1) + 'L' + sx(x0).toFixed(1) + ',' + bottom.toFixed(1) + 'Z';
     svg += '<path d="' + area + '" fill="url(#qgrad)"/>';
     svg += '<path d="' + dl + '" fill="none" stroke="var(--acc)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+    for (const p of pts) {
+      if (p.k === 'topup') {
+        svg += '<circle cx="' + sx(p.t).toFixed(1) + '" cy="' + sy(p.v).toFixed(1)
+          + '" r="4" fill="var(--warn)" stroke="var(--bg)" stroke-width="1.5"/>';
+      }
+    }
     svg += '<circle cx="' + xr + '" cy="' + sy(prevV).toFixed(1) + '" r="7" fill="var(--acc)" opacity="0.18"/>';
     svg += '<circle cx="' + xr + '" cy="' + sy(prevV).toFixed(1) + '" r="3.5" fill="var(--acc)"/>';
   } else if (view === 'delta') {
@@ -927,6 +1101,9 @@ function initQuotaChartHover() {
           + (p.m ? '<span class="m"> · ' + esc(p.m) + '</span>' : '') + '</div>');
       } else if (p.k === 'reset') {
         rows.push('<div class="m">新计费周期开始 · 额度恢复</div>');
+      } else if (p.k === 'topup') {
+        rows.push('<div><span class="m">额度调整 </span><b>+' + fmtQ(p.d, 2) + '</b>'
+          + (p.lim != null ? '<span class="m"> → 额度 ' + fmtQ(p.lim, 0) + '</span>' : '') + '</div>');
       } else if (p.k === 'live') {
         rows.push('<div class="m">实时余额（' + (d.updated_at ? fmtClock(d.updated_at) : '—') + ' 采样）</div>');
       } else if (p.k === 'base') {
@@ -986,6 +1163,7 @@ async function loadQuota() {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     QUOTA = await r.json();
     renderQuota();
+    maybeAutoConnectQuota();
   } catch (e) {
     const st = $('qstatus');
     if (st) { st.textContent = '离线'; st.className = 'badge err'; }
@@ -1021,12 +1199,46 @@ function setQuotaView(v) {
   if (QUOTA) renderQuota();
 }
 
+let QUOTA_AUTO_TRIED = false;
+let QUOTA_AUTO_TRIED_AT = 0;
+let QUOTA_LOGIN_TIMER = null;
+
+const QSRC_TEXT = {
+  ok: '已登录 workbuddy.cn',
+  no_session: '未登录 workbuddy.cn',
+  app_bound: '已登录，但 Cookie 受系统级加密保护，无法自动读取',
+  error: '读取失败',
+  missing: '尚未创建登录窗口配置',
+};
+function qsrcClass(status) {
+  if (status === 'ok') return 'ok';
+  if (status === 'app_bound') return 'warn';
+  if (status === 'no_session' || status === 'missing') return '';
+  return 'err';
+}
+function renderQuotaSources(sources) {
+  const box = $('qauthsources');
+  if (!box) return;
+  if (!sources || !sources.length) {
+    box.innerHTML = '<li class="loading"><span>未发现可检测的本地登录态</span></li>';
+    return;
+  }
+  box.innerHTML = sources.map((s) => {
+    const txt = s.status === 'error' ? (s.detail || QSRC_TEXT.error)
+      : (QSRC_TEXT[s.status] || s.detail || s.status);
+    return '<li class="' + qsrcClass(s.status) + '"><b>' + esc(s.label) + '</b><span>'
+      + esc(txt) + '</span></li>';
+  }).join('');
+}
 function openQuotaAuth() {
   const dlg = $('qauthdlg');
   if (!dlg) return;
   const msg = $('qauthmsg');
   if (msg) { msg.textContent = ''; msg.className = 'tip'; }
+  const box = $('qauthsources');
+  if (box) box.innerHTML = '<li class="loading"><span>正在检测本地登录态…</span></li>';
   if (dlg.showModal) dlg.showModal(); else dlg.setAttribute('open', '');
+  autoConnectQuotaAuth(false, true);
 }
 function closeQuotaAuth() {
   const dlg = $('qauthdlg');
@@ -1036,6 +1248,105 @@ function closeQuotaAuth() {
 function quotaAuthMsg(text, cls) {
   const msg = $('qauthmsg');
   if (msg) { msg.textContent = text; msg.className = 'tip' + (cls ? ' ' + cls : ''); }
+}
+async function loadQuotaAuthSources() {
+  try {
+    const r = await apiFetch('/api/quota/auth/sources');
+    if (!r.ok) return null;
+    const info = await r.json();
+    renderQuotaSources(info.sources || []);
+    const lg = info.login || {};
+    if (lg.state === 'waiting') {
+      quotaAuthMsg('已打开浏览器窗口，请在窗口中登录 workbuddy.cn；登录成功后会自动完成…', 'warn');
+      startQuotaLoginPolling();
+    } else if (lg.state === 'failed' && lg.error) {
+      quotaAuthMsg(lg.error, 'err');
+    } else if (info.auto && info.auto.error) {
+      quotaAuthMsg(info.auto.error, 'warn');
+    }
+    return info;
+  } catch (e) { return null; }
+}
+function maybeAutoConnectQuota() {
+  if (QUOTA_AUTO_TRIED) return;
+  const sy = (QUOTA && QUOTA.history && QUOTA.history.sync) || {};
+  QUOTA_AUTO_TRIED = true;
+  if (sy.has_auth && sy.ok) return;
+  const lg = sy.login || {};
+  if (lg.state === 'waiting') { startQuotaLoginPolling(); return; }
+  QUOTA_AUTO_TRIED_AT = Date.now();
+  autoConnectQuotaAuth(true);
+}
+async function autoConnectQuotaAuth(silent, fromDialog) {
+  if (!silent) quotaAuthMsg('正在检测本地登录态并校验…');
+  const btn = $('qauthauto');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await apiFetch('/api/quota/auth/auto?range=' + encodeURIComponent(quotaRange()), { method: 'POST' });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok) {
+      QUOTA = body; renderQuota();
+      await loadStats();
+      if (!silent) { quotaAuthMsg('已自动连接并同步历史', 'ok'); closeQuotaAuth(); }
+      return true;
+    }
+    const err = (body.error && body.error.message) || '未检测到可用的本地登录态';
+    if (fromDialog) {
+      quotaAuthMsg(err, 'warn');
+      await loadQuotaAuthSources();
+    } else if (!silent) {
+      quotaAuthMsg(err, 'warn');
+    }
+    return false;
+  } catch (e) {
+    if (!silent) quotaAuthMsg('请求失败', 'err');
+    return false;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+async function startQuotaBrowserLogin() {
+  const btn = $('qauthlogin');
+  if (btn) btn.disabled = true;
+  quotaAuthMsg('正在打开浏览器登录窗口…');
+  try {
+    const r = await apiFetch('/api/quota/auth/browser-login', { method: 'POST' });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok) {
+      quotaAuthMsg('已打开浏览器窗口，请在窗口中登录 workbuddy.cn；登录成功后会自动完成…', 'warn');
+      startQuotaLoginPolling();
+    } else {
+      quotaAuthMsg((body.error && body.error.message) || '无法打开登录窗口', 'err');
+    }
+  } catch (e) { quotaAuthMsg('请求失败', 'err'); }
+  if (btn) btn.disabled = false;
+}
+function stopQuotaLoginPolling() {
+  if (QUOTA_LOGIN_TIMER) { clearInterval(QUOTA_LOGIN_TIMER); QUOTA_LOGIN_TIMER = null; }
+}
+function startQuotaLoginPolling() {
+  if (QUOTA_LOGIN_TIMER) return;
+  const startedAt = Date.now();
+  QUOTA_LOGIN_TIMER = setInterval(async () => {
+    if (Date.now() - startedAt > 330000) { stopQuotaLoginPolling(); return; }
+    try {
+      const r = await apiFetch('/api/quota/history');
+      if (!r.ok) return;
+      const st = await r.json();
+      const lg = st.login || {};
+      if (lg.state === 'done') {
+        stopQuotaLoginPolling();
+        const dlg = $('qauthdlg');
+        if (dlg && dlg.open) closeQuotaAuth();
+        await loadQuota();
+        await loadStats();
+      } else if (lg.state === 'failed') {
+        stopQuotaLoginPolling();
+        quotaAuthMsg(lg.error || '登录未完成', 'err');
+        loadQuotaAuthSources();
+      }
+    } catch (e) {}
+  }, 1500);
 }
 async function saveQuotaAuth() {
   const ta = $('qauthcookie');
@@ -1051,7 +1362,7 @@ async function saveQuotaAuth() {
     const body = await r.json().catch(() => ({}));
     if (r.ok) {
       QUOTA = body; renderQuota();
-    await loadStats();
+      await loadStats();
       if (ta) ta.value = '';
       closeQuotaAuth();
     } else {
@@ -1061,25 +1372,14 @@ async function saveQuotaAuth() {
   if (btn) btn.disabled = false;
 }
 async function importQuotaAuthChrome() {
-  const btn = $('qauthchrome');
-  if (btn) btn.disabled = true;
-  quotaAuthMsg('从 Chrome 读取登录态并回填全部历史…');
-  try {
-    const r = await apiFetch('/api/quota/auth/import-chrome?range=' + encodeURIComponent(quotaRange()), { method: 'POST' });
-    const body = await r.json().catch(() => ({}));
-    if (r.ok) {
-      QUOTA = body; renderQuota();
-    await loadStats();
-      closeQuotaAuth();
-    } else {
-      quotaAuthMsg((body.error && body.error.message) || '读取失败', 'err');
-    }
-  } catch (e) { quotaAuthMsg('请求失败', 'err'); }
-  if (btn) btn.disabled = false;
+  // Legacy alias: /api/quota/auth/import-chrome now performs the same local auto-detection.
+  return autoConnectQuotaAuth(false);
 }
 
 $('modelsbody').addEventListener('input', markModelsDirty);
 initLogCols();
+try { USAGE_TAB = localStorage.getItem('wb_usage_tab') === 'local' ? 'local' : 'account'; } catch (e) {}
+setUsageTab(USAGE_TAB);
 loadConfig(true);
 loadUpstream();
 loadKeyStatus();

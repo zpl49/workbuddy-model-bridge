@@ -15,12 +15,13 @@ Two data sources are combined:
    the bridge has been running. When no web session is configured the chart
    falls back to the live ledger only.
 
-Balance model: the usage history has no per-cycle allowance records, so
-historical cycles use the current cycle allowance (limitNum). Within a
-cycle balance = allowance - cumulative credits of requests in that cycle;
-at each cycle boundary it jumps back to the allowance.
+Balance model: the balance curve is drawn directly from the real-time
+synced ledger samples (`limit - credit` at each observed change, plus the
+live `remaining` tail). Nothing is inferred or recomputed retroactively: a
+top-up or allowance change is a `topup` point at the moment it was sampled
+and earlier points keep the values that were actually observed. Per-request
+history rows only feed the deduction events / rate views and range totals.
 """
-import calendar
 import http.client
 import json
 import os
@@ -37,7 +38,7 @@ from . import upstream
 from .config import (QUOTA_FAST_POLL_S, QUOTA_FAST_WINDOW_S, QUOTA_FILE,
                      QUOTA_POLL_S, QUOTA_URL)
 from .credentials import load_api_key
-from .quota_history import CN_TZ, UsageHistory, parse_cn_time
+from .quota_history import UsageHistory, parse_cn_time
 from .util import log
 
 MAX_SAMPLES = 20000
@@ -203,22 +204,6 @@ def _rate_window(span_s: float) -> int:
     return 43200
 
 
-def _cycle_starts_back(cs_ts: float, earliest_ts: float) -> list[float]:
-    """Cycle start timestamps ascending, covering earliest_ts, anchored at cs_ts."""
-    starts = [cs_ts]
-    anchor = datetime.fromtimestamp(cs_ts, CN_TZ)
-    for k in range(1, 241):
-        total = anchor.year * 12 + (anchor.month - 1) - k
-        y, m = total // 12, total % 12 + 1
-        day = min(anchor.day, calendar.monthrange(y, m)[1])
-        dt = anchor.replace(year=y, month=m, day=day)
-        ts = dt.timestamp()
-        starts.append(ts)
-        if ts <= earliest_ts:
-            break
-    return list(reversed(starts))
-
-
 def _thin(seq: list, cap: int, keep_tail: bool = True) -> tuple[list, bool]:
     if len(seq) <= cap:
         return seq, False
@@ -227,6 +212,14 @@ def _thin(seq: list, cap: int, keep_tail: bool = True) -> tuple[list, bool]:
     if keep_tail and out[-1] is not seq[-1]:
         out.append(seq[-1])
     return out, True
+
+
+def _valid_sample(sample: dict) -> bool:
+    """Drop transient API glitches (limit/credit zeroed with an empty cycle)."""
+    lim = sample.get("limit")
+    if lim is None:
+        return False
+    return not (float(lim) <= 0 and not (sample.get("cycle") or ""))
 
 
 def _domain(rng: str, now: float, cs_ts: Optional[float], first_t: Optional[float]) -> tuple[float, float]:
@@ -303,189 +296,85 @@ def _cycle_info(state: dict, tail: Optional[dict]) -> dict:
     }
 
 
-def _series_admin(rng: str, now: float, rows: list[dict], st: dict, cyc: dict,
-                  tail: Optional[dict], status: dict) -> dict:
-    """Balance / deduction series built from the admin per-request history."""
-    all_rows = rows
-    pos_rows = [r for r in all_rows if r["c"] > 0]
-    first_t = all_rows[0]["t"] if all_rows else None
-    last_t = all_rows[-1]["t"] if all_rows else None
+def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
+                 st: dict, cyc: dict, status: dict) -> dict:
+    """Chart series built directly from the real-time synced ledger.
 
-    limit = st.get("limit") if st.get("limit") is not None else (tail or {}).get("limit")
-    if limit is None and tail is not None:
-        limit = tail.get("limit")
-    unlimited = bool(st.get("unlimited")) or (limit is not None and limit < 0)
-    allot = float(limit) if (limit is not None and limit > 0 and not unlimited) else None
-
-    live_used = st.get("used") if st.get("used") is not None else (tail or {}).get("credit")
-    cs_ts = cyc.get("start_ts")
-    if cs_ts is None:
-        cs_ts = parse_cn_time(cyc.get("current"))
-    x0, x1 = _domain(rng, now, cs_ts, first_t)
-    rate_w = _rate_window(x1 - x0)
-
-    # map positive rows to cycles
-    if cs_ts is not None and first_t is not None:
-        starts = _cycle_starts_back(cs_ts, first_t)
-    elif cs_ts is not None:
-        starts = [cs_ts]
-    else:
-        starts = [first_t if first_t is not None else now]
-        cs_ts = starts[0]
-    cur_start = None
-    for s in starts:
-        if abs(s - cs_ts) < 1e-6:
-            cur_start = s
-    if cur_start is None:
-        cur_start = starts[-1]
-
-    by_cycle: dict[int, list[dict]] = {i: [] for i in range(len(starts))}
-    for r in pos_rows:
-        idx = bisect_right(starts, r["t"]) - 1
-        if idx < 0:
-            continue
-        if idx >= len(starts):
-            idx = len(starts) - 1
-        by_cycle[idx].append(r)
-
-    points: list[dict] = []
-    balance_available = allot is not None
-    tail_extra = 0.0
-    if balance_available:
-        for i, cstart in enumerate(starts):
-            used = 0.0
-            points.append({"t": round(cstart, 3), "b": round(allot, 4), "k": "reset"})
-            for r in by_cycle[i]:
-                if r["t"] > now + 1:
-                    continue
-                used += r["c"]
-                points.append({"t": r["t"], "b": round(allot - used, 4), "k": "use",
-                               "c": r["c"], "m": r["m"]})
-            if abs(cstart - cur_start) < 1e-6:
-                if live_used is not None and live_used >= 0:
-                    live_used = float(live_used)
-                    # Only credits the usage list has not caught up with yet count
-                    # as an unsettled tail; a partially backfilled ledger has no
-                    # current-cycle rows at all and must not dump the whole cycle
-                    # into the last window.
-                    last_row_t = all_rows[-1]["t"] if all_rows else None
-                    if last_row_t is not None and (now - last_row_t) <= 6 * 3600:
-                        tail_extra = max(0.0, live_used - used)
-                tail_used = max(used, float(live_used or 0.0))
-                points.append({"t": round(now, 3), "b": round(allot - tail_used, 4),
-                               "k": "live"})
-        # sort defensive (cycles + rows are already ascending)
-        points.sort(key=lambda p: (p["t"], 0 if p["k"] == "reset" else 1))
-        y_max = allot
-        for p in points:
-            if p["b"] > y_max:
-                y_max = p["b"]
-        base_b = allot
-        times = [p["t"] for p in points]
-        bi = bisect_right(times, x0) - 1
-        if bi >= 0:
-            base_b = points[bi]["b"]
-        sliced = [p for p in points if p["t"] > x0 and p["t"] <= x1 + 1e-3]
-        # keep only up to the first live point at "now"
-        base = {"t": round(x0, 3), "b": round(base_b, 4), "k": "base"}
-        out_points, truncated = _thin(sliced, MAX_SNAPSHOT_POINTS)
-        # always keep the final state (live tail) if it was thinned away
-        if sliced and out_points and out_points[-1] is not sliced[-1]:
-            out_points.append(sliced[-1])
-    else:
-        # unlimited / unknown allowance: plot cumulative credits from x0
-        base = {"t": round(x0, 3), "b": 0.0, "k": "base"}
-        cum = 0.0
-        out_points = []
-        for r in pos_rows:
-            if r["t"] <= x0:
-                continue
-            if r["t"] > x1 + 1e-6:
-                break
-            cum += r["c"]
-            out_points.append({"t": r["t"], "b": round(cum, 4), "k": "use",
-                               "c": r["c"], "m": r["m"]})
-        out_points, truncated = _thin(out_points, MAX_SNAPSHOT_POINTS)
-        y_max = out_points[-1]["b"] if out_points else 0.0
-        base_b = 0.0
-
-    # events: positive deductions in [x0 - rate_w, x1] (pre-window feeds rate view)
-    ev_all = [r for r in pos_rows if r["t"] > (x0 - rate_w) and r["t"] <= x1]
-    in_domain = [r for r in ev_all if r["t"] > x0]
-    range_credits = round(sum(r["c"] for r in in_domain), 4)
-    range_requests = sum(1 for r in all_rows if x0 < r["t"] <= x1)
-    events, ev_trunc = _thin(ev_all, MAX_SNAPSHOT_EVENTS)
-    if ev_all and events and events[-1] is not ev_all[-1]:
-        events = events + [ev_all[-1]]
-
-    return {
-        "mode": "admin",
-        "available": True,
-        "row_count": len(all_rows),
-        "earliest": _iso(first_t),
-        "latest": _iso(last_t),
-        "sync": status,
-        "range": rng,
-        "x0": round(x0, 3),
-        "x1": round(x1, 3),
-        "balance_available": balance_available,
-        "unlimited": unlimited,
-        "limit": limit,
-        "y_max": round(y_max, 4),
-        "base": base,
-        "points": out_points,
-        "events": [{"t": r["t"], "c": r["c"], "m": r["m"]} for r in events],
-        "rate_window_s": rate_w,
-        "range_credits": range_credits,
-        "range_requests": range_requests,
-        "truncated": bool(truncated or ev_trunc),
-        "tail_extra": round(tail_extra, 4),
-    }
-
-
-def _series_ledger(rng: str, now: float, samples: list[dict], st: dict,
-                   cyc: dict, status: dict) -> dict:
-    """Fallback series from the live ledger when no admin history exists."""
+    Balance points are the observed samples as-is (``limit - credit`` at the
+    moment they were sampled); no allowance inference or retroactive rewrite.
+    A top-up/allowance change observed mid-cycle is a ``topup`` point at the
+    sample time. Per-request rows (when available) only feed the deduction
+    events / rate views and range totals.
+    """
+    samples = [s for s in samples if _valid_sample(s)]
     first_t = samples[0]["t"] if samples else None
+    domain_first = first_t
+    if rows:
+        row_first = rows[0]["t"]
+        domain_first = row_first if domain_first is None else min(domain_first, row_first)
     cs_ts = cyc.get("start_ts")
-    x0, x1 = _domain(rng, now, cs_ts, first_t)
+    x0, x1 = _domain(rng, now, cs_ts, domain_first)
     rate_w = _rate_window(x1 - x0)
     limit = st.get("limit")
     unlimited = bool(st.get("unlimited")) or (limit is not None and limit < 0)
-    current_cycle = (samples[-1].get("cycle") or "") if samples else (st.get("cycle_start") or "")
-    # ledger balance at a point: prefer remaining when limited and cycle fits
-    pts = []
+
+    points: list[dict] = []
+    topups: list[dict] = []
+    prev_cycle: Optional[str] = None
+    prev_lim: Optional[float] = None
     for s in samples:
-        lim = s.get("limit")
-        if lim is None or lim < 0:
-            b = None
+        lim = float(s["limit"])
+        cyc_s = s.get("cycle") or ""
+        b = None if lim < 0 else round(lim - s["credit"], 4)
+        if b is None:
+            prev_cycle, prev_lim = cyc_s, lim
+            continue
+        if prev_cycle is not None and cyc_s != prev_cycle:
+            points.append({"t": s["t"], "b": b, "k": "reset"})
+        elif prev_lim is not None and prev_lim <= 0:
+            points.append({"t": s["t"], "b": b, "k": "reset"})
+        elif prev_lim is not None and abs(lim - prev_lim) > 1e-9:
+            d = round(lim - prev_lim, 4)
+            topups.append({"t": round(s["t"], 3), "d": d, "limit": round(lim, 4)})
+            points.append({"t": s["t"], "b": b, "k": "topup", "d": d,
+                           "lim": round(lim, 4)})
         else:
-            b = round(lim - s["credit"], 4)
-        pts.append({"t": s["t"], "b": b, "k": "use", "c": s.get("delta"),
-                    "m": "", "cycle": s.get("cycle") or "", "used": s["credit"]})
-    # cycle transitions reset the balance to the new allowance
-    out_pts = []
-    prev_cycle = None
-    for p in pts:
-        if prev_cycle is not None and p["cycle"] != prev_cycle and p["b"] is not None:
-            out_pts.append({"t": p["t"], "b": p["b"], "k": "reset"})
-        elif p["b"] is not None:
-            out_pts.append({"t": p["t"], "b": p["b"], "k": "use",
-                            "c": p["c"], "m": ""})
-        prev_cycle = p["cycle"]
-    points = out_pts
-    balance_available = bool(points) and any(p["b"] is not None for p in points)
+            points.append({"t": s["t"], "b": b, "k": "use",
+                           "c": s.get("delta"), "m": ""})
+        prev_cycle, prev_lim = cyc_s, lim
+
+    # events: per-request rows when synced, otherwise live sample deltas
+    if rows:
+        ev_src = [{"t": r["t"], "c": r["c"], "m": r["m"]} for r in rows
+                  if r["c"] > 0 and r["t"] > (x0 - rate_w) and r["t"] <= x1]
+        range_requests = sum(1 for r in rows if x0 < r["t"] <= x1)
+        mode, available, row_count = "admin", True, len(rows)
+        earliest = _iso(rows[0]["t"])
+        latest = _iso(rows[-1]["t"])
+    else:
+        ev_src = [{"t": s["t"], "c": round(float(s["delta"]), 4), "m": ""}
+                  for s in samples
+                  if isinstance(s.get("delta"), (int, float)) and s["delta"] > 0
+                  and s["t"] > (x0 - rate_w) and s["t"] <= x1]
+        range_requests = sum(1 for e in ev_src if e["t"] > x0)
+        mode, available, row_count = "ledger", False, len(samples)
+        earliest = _iso(first_t)
+        latest = _iso(samples[-1]["t"]) if samples else None
+    in_domain = [e for e in ev_src if e["t"] > x0]
+    range_credits = round(sum(e["c"] for e in in_domain), 4)
+    events, ev_trunc = _thin(ev_src, MAX_SNAPSHOT_EVENTS)
+    if ev_src and events and events[-1] is not ev_src[-1]:
+        events = events + [ev_src[-1]]
+
+    balance_available = bool(points)
     if balance_available:
-        y_max = float(limit) if (limit is not None and limit > 0) else 0.0
+        y_max = max(p["b"] for p in points)
+        if limit is not None and limit > 0:
+            y_max = max(y_max, float(limit))
+        base_b = points[0]["b"]
         for p in points:
-            if p["b"] is not None and p["b"] > y_max:
-                y_max = p["b"]
-        base_b = float(limit) if (limit is not None and limit > 0) else None
-        for p in points:
-            if p["t"] <= x0 and p["b"] is not None:
+            if p["t"] <= x0:
                 base_b = p["b"]
-        if base_b is None:
-            base_b = 0.0
         if st.get("remaining") is not None:
             points = points + [{"t": round(now, 3), "b": st["remaining"], "k": "live"}]
         base = {"t": round(x0, 3), "b": round(base_b, 4), "k": "base"}
@@ -497,29 +386,20 @@ def _series_ledger(rng: str, now: float, samples: list[dict], st: dict,
         base = {"t": round(x0, 3), "b": 0.0, "k": "base"}
         cum = 0.0
         out_points = []
-        for s in samples:
-            if s["t"] <= x0:
+        for e in ev_src:
+            if e["t"] <= x0:
                 continue
-            d = s.get("delta")
-            if not isinstance(d, (int, float)) or d <= 0:
-                continue
-            cum += float(d)
-            out_points.append({"t": s["t"], "b": round(cum, 4), "k": "use",
-                               "c": round(float(d), 4), "m": ""})
+            cum += e["c"]
+            out_points.append({"t": e["t"], "b": round(cum, 4), "k": "use",
+                               "c": e["c"], "m": e["m"]})
         out_points, truncated = _thin(out_points, MAX_SNAPSHOT_POINTS)
         y_max = out_points[-1]["b"] if out_points else 0.0
-    events = []
-    for s in samples:
-        d = s.get("delta")
-        if isinstance(d, (int, float)) and d > 0 and s["t"] > x0 - rate_w and s["t"] <= x1:
-            events.append({"t": s["t"], "c": round(float(d), 4), "m": ""})
-    in_domain = [e for e in events if e["t"] > x0]
     return {
-        "mode": "ledger",
-        "available": False,
-        "row_count": len(samples),
-        "earliest": _iso(first_t),
-        "latest": _iso(samples[-1]["t"]) if samples else None,
+        "mode": mode,
+        "available": available,
+        "row_count": row_count,
+        "earliest": earliest,
+        "latest": latest,
         "sync": status,
         "range": rng,
         "x0": round(x0, 3),
@@ -527,15 +407,18 @@ def _series_ledger(rng: str, now: float, samples: list[dict], st: dict,
         "balance_available": balance_available,
         "unlimited": unlimited,
         "limit": limit,
+        "allowance": float(limit) if (limit is not None and limit > 0) else None,
         "y_max": round(y_max, 4) if y_max else None,
         "base": base,
         "points": out_points,
         "events": events,
         "rate_window_s": rate_w,
-        "range_credits": round(sum(e["c"] for e in in_domain), 4),
-        "range_requests": len(in_domain),
-        "truncated": bool(truncated),
+        "range_credits": range_credits,
+        "range_requests": range_requests,
+        "truncated": bool(truncated or ev_trunc),
         "tail_extra": 0.0,
+        "topups": topups,
+        "balance_start": _iso(first_t),
     }
 
 
@@ -553,6 +436,8 @@ class QuotaTracker:
         self._fetch = fetcher or self._default_fetch
         self._now = now or time.time
         self.history = history
+        if history is not None and hasattr(history, "set_tail_probe"):
+            history.set_tail_probe(self._tail_extra)
         self._lock = threading.RLock()
         self._poll_lock = threading.Lock()
         self.samples: list[dict] = []
@@ -595,10 +480,12 @@ class QuotaTracker:
                     continue
                 since = _num(raw.get("since"))
                 delta = _num(raw.get("delta"))
-                rows.append({
+                row = {
                     "t": t, "since": since, "credit": credit, "limit": limit,
                     "cycle": str(raw.get("cycle") or ""), "delta": delta,
-                })
+                }
+                if _valid_sample(row):
+                    rows.append(row)
             rows.sort(key=lambda r: r["t"])
             self.samples = rows[-MAX_SAMPLES:]
             if self.samples:
@@ -684,6 +571,11 @@ class QuotaTracker:
         credit = round(usage["credit"], 4)
         limit = round(usage["limit"], 4)
         cycle = usage.get("cycle_start") or ""
+        if limit <= 0 and not cycle:
+            # Transient upstream glitch (limit and credit both zeroed, empty
+            # cycle): never let it overwrite the live state or the ledger.
+            log(f"quota poll returned empty cycle/limit={limit:g}; ignored", "WARN")
+            return
         sample: Optional[dict] = None
         with self._lock:
             prev = self._observed
@@ -728,6 +620,23 @@ class QuotaTracker:
                 since = (now - sample["since"]) if sample["since"] is not None else 0.0
                 log(f"quota change credit={credit:g} delta={sample['delta']:+g} "
                     f"remaining={remaining} observed_after={since:.1f}s")
+            if self.history is not None and hasattr(self.history, "kick"):
+                self.history.kick()
+
+    def _tail_extra(self) -> float:
+        """Credits the live balance shows beyond the synced ledger this cycle."""
+        if self.history is None:
+            return 0.0
+        with self._lock:
+            used = self.state.get("used")
+            cycle_start = self.state.get("cycle_start")
+        if used is None or not cycle_start:
+            return 0.0
+        cs_ts = parse_cn_time(cycle_start)
+        if cs_ts is None:
+            return 0.0
+        total = sum(r["c"] for r in self.history.all_rows() if r["t"] >= cs_ts)
+        return max(0.0, float(used) - total)
 
     # ---- background thread -----------------------------------------------
 
@@ -788,7 +697,7 @@ class QuotaTracker:
         now = float(now if now is not None else self._now())
         with self._lock:
             st = dict(self.state)
-            all_samples = [dict(s) for s in self.samples]
+            all_samples = [dict(s) for s in self.samples if _valid_sample(s)]
 
         tail = all_samples[-1] if all_samples else None
         hist_rows = self.history.all_rows() if self.history is not None else []
@@ -806,19 +715,22 @@ class QuotaTracker:
         if cs_ts is None:
             cs_ts = parse_cn_time(cyc.get("current"))
 
+        series = _series_live(rng, now, all_samples, hist_rows, st, cyc, status)
         if hist_rows:
-            series = _series_admin(rng, now, hist_rows, st, cyc, tail, status)
+            extra = self._tail_extra()
             first_t = hist_rows[0]["t"]
-            extra = float(series.get("tail_extra") or 0.0)
             burn: dict[str, Optional[dict]] = {}
             for name, seconds in BURN_WINDOWS:
                 burn[name] = _history_burn(hist_rows, now, seconds, extra, first_t)
-            series_start = _iso(first_t)
         else:
-            series = _series_ledger(rng, now, all_samples, st, cyc, status)
             burn = {name: _window_burn(all_samples, now, seconds)
                     for name, seconds in BURN_WINDOWS}
-            series_start = _iso(all_samples[0]["t"]) if all_samples else None
+        if all_samples:
+            series_start = _iso(all_samples[0]["t"])
+        elif hist_rows:
+            series_start = _iso(hist_rows[0]["t"])
+        else:
+            series_start = None
 
         eta = _eta(remaining, burn, now, cyc.get("reset_ts"))
         cycle_pace: Optional[float] = None

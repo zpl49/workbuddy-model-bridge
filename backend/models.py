@@ -257,5 +257,54 @@ def upstream_catalogue(api_key: Optional[str] = None, refresh: bool = False,
     return {"models": [], "source": "none", "fetched_at": None, "error": error}
 
 
+def product_json_model_ids() -> list[str]:
+    """Ids of the static product.json fallback catalogue (empty when absent)."""
+    return [m["id"] for m in _product_json_models()]
+
+
+def needs_seed(models: list[dict], path: Path) -> bool:
+    """True when models.json has never been written or only holds the fallback."""
+    if not Path(path).exists() or not models:
+        return True
+    # The built-in DEFAULT_MODELS fallback is a single `auto` entry without a
+    # concrete upstream model.
+    return (len(models) == 1 and models[0].get("id") == "auto"
+            and not models[0].get("real_model"))
+
+
+def models_are_unconfigured(models: list[dict], path: Path) -> bool:
+    """True when the exposed list was never curated (missing, fallback, or
+    still exactly the product.json fallback seeded on first launch)."""
+    if needs_seed(models, path):
+        return True
+    try:
+        prod = product_json_model_ids()
+    except Exception:
+        prod = []
+    return bool(prod) and [m.get("id") for m in models] == prod
+
+
+def seed_models_file(path: Path, force: bool = False,
+                     catalogue: Optional[dict] = None) -> Optional[list[dict]]:
+    """First-run convenience: create models.json from the best catalogue.
+
+    Order comes from ``upstream_catalogue``: account API (when an API key is
+    configured), cached account list, then the installed product.json. Returns
+    the written entries, or None when nothing was seeded.
+    """
+    path = Path(path)
+    current = load_models(path)
+    if not force and not needs_seed(current, path):
+        return None
+    cat = catalogue if catalogue is not None else upstream_catalogue()
+    entries = [m for m in (cat.get("models") or [])
+               if isinstance(m, dict) and m.get("id")]
+    if not entries:
+        return None
+    save_models(entries, path)
+    log(f"models.json seeded from {cat.get('source')}: {len(entries)} models")
+    return entries
+
+
 def upstream_models(api_key: Optional[str] = None, refresh: bool = False) -> list[dict]:
     return upstream_catalogue(api_key=api_key, refresh=refresh)["models"]

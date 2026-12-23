@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,7 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from backend import config, models, protocol, quota, quota_history, server, stats, streaming, translate, upstream  # noqa: E402
+from backend import config, free_quota, models, protocol, quota, quota_history, server, stats, streaming, translate, upstream  # noqa: E402
 
 
 def parse_sse(gen):
@@ -892,12 +893,11 @@ class TestQuota(unittest.TestCase):
             self.assertEqual(h["x0"], t_now - 86400)
             self.assertEqual(h["x1"], t_now)
             self.assertEqual(h["y_max"], 4000.0)
-            # 24h window starts inside the previous cycle (ended with 30+10 used)
-            self.assertEqual(h["base"]["b"], 3960.0)
-            self.assertEqual([p["k"] for p in h["points"]], ["reset", "use", "use", "live"])
-            self.assertEqual([p["b"] for p in h["points"]], [4000.0, 3980.0, 3965.0, 3940.0])
-            self.assertEqual(h["points"][0]["t"], quota_history.parse_cn_time("2026-12-16 00:00:00"))
-            self.assertEqual(h["tail_extra"], 25.0)
+            # balance comes straight from the live samples; history rows only feed events
+            self.assertEqual(h["base"]["b"], 3940.0)
+            self.assertEqual([p["k"] for p in h["points"]], ["use", "live"])
+            self.assertEqual([p["b"] for p in h["points"]], [3940.0, 3940.0])
+            self.assertEqual(h["tail_extra"], 0.0)
             self.assertEqual(h["range_requests"], 2)
             self.assertEqual(h["range_credits"], 35.0)
             # burn includes the unsettled live delta in every window
@@ -913,24 +913,122 @@ class TestQuota(unittest.TestCase):
 
             cyc = q.snapshot("cycle")["history"]
             self.assertEqual(cyc["x0"], quota_history.parse_cn_time("2026-12-16 00:00:00"))
-            self.assertEqual(cyc["base"]["b"], 4000.0)
-            self.assertEqual([p["k"] for p in cyc["points"]], ["use", "use", "live"])
+            self.assertEqual(cyc["base"]["b"], 3940.0)
+            self.assertEqual([p["k"] for p in cyc["points"]], ["use", "live"])
             self.assertEqual(cyc["y_max"], 4000.0)
 
             al = q.snapshot("all")["history"]
             self.assertEqual(al["x0"], quota_history.parse_cn_time("2026-11-20 10:00:00"))
-            self.assertEqual(al["base"]["b"], 3990.0)
-            self.assertEqual([p["b"] for p in al["points"]],
-                             [3960.0, 4000.0, 3980.0, 3965.0, 3940.0])
-            self.assertEqual(sum(1 for p in al["points"] if p["k"] == "reset"), 1)
+            self.assertEqual(al["base"]["b"], 3940.0)
+            self.assertEqual([p["k"] for p in al["points"]], ["use", "live"])
             self.assertEqual(al["y_max"], 4000.0)
+            self.assertEqual(al["points"][-1]["b"], 3940.0)
 
             hr = q.snapshot("1h")["history"]
             self.assertEqual(hr["x0"], t_now - 3600)
-            self.assertEqual(hr["base"]["b"], 3980.0)  # balance at 11:00 after r4
+            self.assertEqual(hr["base"]["b"], 3940.0)
             self.assertEqual([p["k"] for p in hr["points"]], ["use", "live"])
-            self.assertEqual([p["b"] for p in hr["points"]], [3965.0, 3940.0])
+            self.assertEqual([p["b"] for p in hr["points"]], [3940.0, 3940.0])
             self.assertEqual(hr["range_credits"], 15.0)
+
+    def test_topup_does_not_rewrite_history(self):
+        with tempfile.TemporaryDirectory() as td:
+            cycle = "2026-12-16 00:00:00"
+            t0 = quota_history.parse_cn_time("2026-12-16 12:00:00")
+            t1 = t0 + 3600
+            t2 = t0 + 3 * 3600
+            rows = [
+                {"id": "r0", "t": quota_history.parse_cn_time("2026-11-20 10:00:00"), "c": 30.0, "m": "a"},
+                {"id": "r1", "t": quota_history.parse_cn_time("2026-12-16 10:00:00"), "c": 100.0, "m": "a"},
+                {"id": "r2", "t": quota_history.parse_cn_time("2026-12-16 11:00:00"), "c": 50.0, "m": "b"},
+                {"id": "r3", "t": quota_history.parse_cn_time("2026-12-16 14:00:00"), "c": 20.0, "m": "c"},
+            ]
+            clock = {"t": t0}
+            resp = {"p": self._payload(150.0, limit=4000, cycle=cycle)}
+            q = quota.QuotaTracker(
+                Path(td) / "q.jsonl", fetcher=lambda _k: resp["p"],
+                now=lambda: clock["t"], history=self._StubHistory(rows))
+            self.assertTrue(q.poll_once())
+            clock["t"] = t1
+            resp["p"] = self._payload(150.0, limit=6000, cycle=cycle)  # top-up +2000
+            self.assertTrue(q.poll_once())
+            self.assertIsNone(q.samples[-1]["delta"])
+            clock["t"] = t2
+            resp["p"] = self._payload(170.0, limit=6000, cycle=cycle)
+            self.assertTrue(q.poll_once())
+
+            h = q.snapshot("all")["history"]
+            self.assertEqual(h["limit"], 6000.0)
+            self.assertEqual(h["allowance"], 6000.0)
+            self.assertEqual(h["y_max"], 6000.0)
+            self.assertEqual(h["topups"], [{"t": round(t1, 3), "d": 2000.0, "limit": 6000.0}])
+            kinds = [p["k"] for p in h["points"]]
+            # balance points are the real samples only; history rows never inject points
+            self.assertEqual(kinds, ["use", "topup", "use", "live"])
+            bs = [p["b"] for p in h["points"]]
+            # pre-top-up sample keeps its real 4000-based balance, top-up jumps +2000
+            self.assertEqual(bs, [3850.0, 5850.0, 5830.0, 5830.0])
+            self.assertEqual(h["base"]["b"], 3850.0)
+            top = h["points"][1]
+            self.assertEqual(top["d"], 2000.0)
+            self.assertEqual(top["lim"], 6000.0)
+            h24 = q.snapshot("24h")["history"]
+            self.assertEqual(h24["base"]["b"], 3850.0)
+            self.assertTrue(all(p["b"] <= 4000.0 for p in h24["points"] if p["t"] < t1))
+            self.assertEqual(h24["points"][-1]["b"], 5830.0)
+            self.assertEqual(h24["tail_extra"], 0.0)
+
+    def test_anomalous_empty_sample_is_ignored(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "q.jsonl"
+            clock = {"t": 1000.0}
+            resp = {"p": self._payload(100.0)}
+            q = quota.QuotaTracker(path, fetcher=lambda _k: resp["p"], now=lambda: clock["t"])
+            self.assertTrue(q.poll_once())
+            self.assertEqual(len(q.samples), 1)
+            clock["t"] = 1010.0
+            resp["p"] = self._payload(0.0, limit=0, cycle="", cycle_end="", reset="")
+            q.poll_once()
+            self.assertEqual(len(q.samples), 1)
+            self.assertEqual(q.state["used"], 100.0)
+            self.assertEqual(q.state["remaining"], 3900.0)
+            # a persisted glitch line is dropped on load as well
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"t": 1010.0, "since": 1000.0, "credit": 0.0,
+                                     "limit": 0.0, "cycle": "", "delta": None}) + "\n")
+            q2 = quota.QuotaTracker(path, fetcher=lambda _k: resp["p"], now=lambda: clock["t"])
+            self.assertEqual(len(q2.samples), 1)
+            self.assertEqual(q2.samples[0]["credit"], 100.0)
+
+    def test_snapshot_ledger_marks_topup(self):
+        with tempfile.TemporaryDirectory() as td:
+            t0 = quota_history.parse_cn_time("2026-12-18 00:00:00")
+            clock = {"t": 0.0}
+            resp = {"p": self._payload(100.0, cycle="2026-12-18 00:00:00")}
+            q = quota.QuotaTracker(Path(td) / "q.jsonl", fetcher=lambda _k: resp["p"],
+                                   now=lambda: t0 + clock["t"])
+            self.assertTrue(q.poll_once())
+            clock["t"] = 60.0
+            resp["p"] = self._payload(120.0, cycle="2026-12-18 00:00:00")
+            self.assertTrue(q.poll_once())
+            clock["t"] = 120.0
+            resp["p"] = self._payload(120.0, limit=6000, cycle="2026-12-18 00:00:00")
+            self.assertTrue(q.poll_once())
+            clock["t"] = 180.0
+            resp["p"] = self._payload(130.0, limit=6000, cycle="2026-12-18 00:00:00")
+            self.assertTrue(q.poll_once())
+            h = q.snapshot("all")["history"]
+            self.assertEqual(h["mode"], "ledger")
+            self.assertEqual(h["y_max"], 6000.0)
+            self.assertEqual(h["allowance"], 6000.0)
+            self.assertEqual(h["topups"], [{"t": t0 + 120.0, "d": 2000.0, "limit": 6000.0}])
+            self.assertEqual([p["k"] for p in h["points"]],
+                             ["use", "topup", "use", "live"])
+            self.assertEqual([p["b"] for p in h["points"]],
+                             [3880.0, 5880.0, 5870.0, 5870.0])
+            self.assertEqual(h["base"]["b"], 3900.0)
+            self.assertEqual(h["points"][1]["d"], 2000.0)
+            self.assertEqual(h["points"][0]["b"], 3880.0)  # pre-top-up balance untouched
 
     def test_history_auth_errors_and_unlimited_series(self):
         with tempfile.TemporaryDirectory() as td:
@@ -992,10 +1090,14 @@ class TestQuotaHistory(unittest.TestCase):
         row = quota_history.parse_request_row({
             "requestId": "r-1", "credit": 2.5, "model": "m",
             "requestTime": "2026-12-16 10:00:00"})
-        self.assertEqual(row["id"], "r-1")
-        self.assertEqual(row["t"], quota_history.parse_cn_time("2026-12-16 10:00:00"))
+        t0 = quota_history.parse_cn_time("2026-12-16 10:00:00")
+        self.assertEqual(row["id"], f"r-1:{int(t0)}")
+        self.assertEqual(row["r"], "r-1")
+        self.assertEqual(row["t"], t0)
         self.assertEqual(row["c"], 2.5)
         self.assertEqual(row["m"], "m")
+        self.assertEqual(row["cl"], "")
+        self.assertEqual(row["in"], "")
         self.assertIsNone(quota_history.parse_request_row({"requestId": "", "credit": 1}))
         self.assertIsNone(quota_history.parse_request_row({"requestId": "x"}))
         zero = quota_history.parse_request_row({
@@ -1038,7 +1140,8 @@ class TestQuotaHistory(unittest.TestCase):
             self.assertEqual(h.meta["error_kind"], "auth")
             self.assertIn("登录态", h.meta["error"])
             h.save_auth("session=S1; session_2=S2", "manual")
-            self.assertEqual(oct((td / "auth.json").stat().st_mode & 0o777), "0o600")
+            if os.name != "nt":
+                self.assertEqual(oct((td / "auth.json").stat().st_mode & 0o777), "0o600")
             self.assertTrue(h.sync(full=True))
             # 2 chunks (Jan, Feb) + 1 extra page in Jan = 3 calls
             self.assertEqual(len(calls), 3)
@@ -1054,8 +1157,10 @@ class TestQuotaHistory(unittest.TestCase):
             self.assertEqual(calls[2]["startTime"], "2026-02-01 00:00:00")
             self.assertEqual(calls[2]["endTime"], "2026-02-15 12:00:00")
             self.assertEqual(len(h.rows), 4)
-            self.assertEqual(h.rows["rC"]["c"], 3.0)
-            self.assertEqual(h.rows["rB"]["c"], 0.0)
+            by_req = {r["r"]: r for r in h.rows.values()}
+            self.assertEqual(by_req["rC"]["c"], 3.0)
+            self.assertEqual(by_req["rB"]["c"], 0.0)
+            self.assertEqual(by_req["rA"]["cl"], "WorkBuddy")
             self.assertEqual(len((td / "hist.jsonl").read_text().splitlines()), 4)
             st = h.status()
             self.assertTrue(st["available"])
@@ -1089,6 +1194,46 @@ class TestQuotaHistory(unittest.TestCase):
             self.assertEqual(calls[0]["startTime"], "2026-02-14 12:00:00")
             self.assertEqual(len(h2.rows), 5)
             self.assertEqual(len((td / "hist.jsonl").read_text().splitlines()), 5)
+
+    def test_sync_drops_settling_row_versions(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            now = {"t": quota_history.parse_cn_time("2026-02-15 12:00:00")}
+            state = {"rows": [self._raw("rA", "2026-02-15 09:00:00", 10.0)]}
+
+            def caller(cookie, body):
+                return 200, json.dumps({"code": 0, "data": {
+                    "total": len(state["rows"]), "data": state["rows"],
+                    "nextPageToken": None}})
+
+            h = quota_history.UsageHistory(
+                td / "hist.jsonl", td / "auth.json", caller=caller,
+                chrome_importer=lambda: None, now=lambda: now["t"],
+                earliest="2026-02-01", auto_import=False, overlap_s=3600)
+            h.save_auth("session=S1; session_2=S2", "manual")
+            self.assertTrue(h.sync(full=True))
+            self.assertEqual(len(h.rows), 1)
+            old_id = "rA:" + str(int(quota_history.parse_cn_time("2026-02-15 09:00:00")))
+            self.assertIn(old_id, h.rows)
+
+            # backend settles the request: same requestId, credit grows, time moves
+            now["t"] += 120.0
+            state["rows"] = [
+                self._raw("rA", "2026-02-15 09:01:00", 12.5),
+                self._raw("rA", "2026-02-15 09:02:00", 1.0),  # distinct sub-request, same id
+                self._raw("rB", "2026-02-15 09:30:00", 0.5),
+            ]
+            self.assertTrue(h.sync(full=False))
+            self.assertEqual(len(h.rows), 3)
+            self.assertNotIn(old_id, h.rows)
+            self.assertAlmostEqual(sum(r["c"] for r in h.rows.values()), 14.0)
+            lines = [l for l in (td / "hist.jsonl").read_text().splitlines() if l.strip()]
+            self.assertEqual(len(lines), 3)
+            h2 = quota_history.UsageHistory(
+                td / "hist.jsonl", td / "auth.json", caller=caller,
+                chrome_importer=lambda: None, now=lambda: now["t"],
+                earliest="2026-02-01", auto_import=False)
+            self.assertEqual(len(h2.rows), 3)
 
     def test_auth_refresh_from_chrome_and_persistent_failure(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1167,6 +1312,16 @@ class TestFrontendAssets(unittest.TestCase):
         self.assertIn("__GUI_BUILD__", html)
         self.assertIn("addRow()", html)
         self.assertIn("首字", html)
+        self.assertIn("setUsageTab", js)
+        self.assertIn("renderAccountStats", js)
+        self.assertIn("当前额度", js)
+        self.assertIn("额度调整", js)
+        self.assertIn("topup", js)
+        self.assertIn('id="usagetabs"', html)
+        self.assertIn('id="usagepanel-account"', html)
+        self.assertIn('id="usagepanel-local"', html)
+        self.assertIn("账户数据", html)
+        self.assertIn("本地记录", html)
 
     def test_quota_card_is_first_and_wired(self):
         html = (ROOT / "frontend/index.html").read_text()
@@ -1467,12 +1622,17 @@ class TestWorkBuddyDiscovery(unittest.TestCase):
                 p = root / "versions" / ver / "resources/app.asar.unpacked/cli/product.json"
                 p.parent.mkdir(parents=True)
                 p.write_text('{"models": []}')
+            # Leftovers from an in-progress WorkBuddy update must be ignored.
+            stale = root / "versions" / ".5.14.0.gc-deleting" / "resources/app.asar.unpacked/cli/product.json"
+            stale.parent.mkdir(parents=True)
+            stale.write_text('{"models": []}')
             flat = root / "resources/app.asar.unpacked/cli/product.json"
             flat.parent.mkdir(parents=True)
             flat.write_text('{"models": []}')
             found = [p for p in config.product_json_from_install_dir(root) if p.exists()]
             self.assertEqual(found[0], root / "versions/5.13.2/resources/app.asar.unpacked/cli/product.json")
             self.assertEqual(found[-1], flat)
+            self.assertNotIn(stale, found)
 
     def test_models_file_roundtrip_is_utf8(self):
         from backend import models
@@ -1708,5 +1868,559 @@ class TestConversationAffinity(unittest.TestCase):
         self.assertEqual(rec.usage["cache_read_input_tokens"], 90)
 
 
+class TestLocalLoginState(unittest.TestCase):
+    def test_aes_gcm_nist_vector(self):
+        from backend import aesgcm
+        key = bytes.fromhex("feffe9928665731c6d6a8f9467308308")
+        iv = bytes.fromhex("cafebabefacedbaddecaf888")
+        pt = bytes.fromhex(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+            "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")
+        aad = bytes.fromhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+        ct = bytes.fromhex(
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e"
+            "21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091")
+        tag = bytes.fromhex("5bc94fbc3221a5db94fae95ae7121a47")
+        self.assertEqual(aesgcm.aes_gcm_decrypt(key, iv, ct, tag, aad), pt)
+        c2, t2 = aesgcm.aes_gcm_encrypt(key, iv, pt, aad)
+        self.assertEqual((c2, t2), (ct, tag))
+        with self.assertRaises(ValueError):
+            aesgcm.aes_gcm_decrypt(key, iv, ct, tag[:-1] + bytes([tag[-1] ^ 1]), aad)
+
+    def test_v20_is_reported_as_app_bound(self):
+        from backend import browser_cookies as bc
+        with self.assertRaises(bc.AppBoundEncrypted):
+            bc.decrypt_cookie_value("www.workbuddy.cn", b"v20" + b"\0" * 40)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows DPAPI os_crypt scheme")
+    def test_windows_v10_gcm_cookie_decrypt(self):
+        import hashlib
+        from backend import aesgcm, browser_cookies as bc
+        key = bytes(range(32))
+        host = "www.workbuddy.cn"
+        nonce = bytes(range(12))
+        plain = hashlib.sha256(host.encode()).digest() + b"session-value-123"
+        ct, tag = aesgcm.aes_gcm_encrypt(key, nonce, plain)
+        self.assertEqual(bc.decrypt_cookie_value(host, b"v10" + nonce + ct + tag, key=key),
+                         "session-value-123")
+        with self.assertRaises(ValueError):
+            bc.decrypt_cookie_value(host, b"v10" + nonce + ct + tag, key=bytes(32))
+
+    def test_sniff_plain_value_store(self):
+        import sqlite3
+        from backend import browser_cookies as bc
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "Chrome" / "User Data"
+            prof = base / "Default" / "Network"
+            prof.mkdir(parents=True)
+            db = prof / "Cookies"
+            con = sqlite3.connect(db)
+            con.execute("create table cookies (host_key text, name text, encrypted_value blob, value text)")
+            con.execute("insert into cookies values ('www.workbuddy.cn','session','', 'S1')")
+            con.execute("insert into cookies values ('www.workbuddy.cn','session_2','', 'S2')")
+            con.execute("insert into cookies values ('.workbuddy.cn','other','', 'X')")
+            con.commit()
+            con.close()
+            store = bc.Store("chrome", "Chrome", "chromium", db, base)
+            with mock.patch.object(bc, "list_cookie_stores", return_value=[store]):
+                cands, diags = bc.sniff()
+            self.assertEqual(cands, [("chrome", "Chrome", "session=S1; session_2=S2",
+                                      bc.chromium_ua("chrome"))])
+            self.assertEqual(diags[0]["status"], "ok")
+
+    def test_sniff_marks_store_without_session(self):
+        import sqlite3
+        from backend import browser_cookies as bc
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "Chrome" / "User Data"
+            prof = base / "Default" / "Network"
+            prof.mkdir(parents=True)
+            db = prof / "Cookies"
+            con = sqlite3.connect(db)
+            con.execute("create table cookies (host_key text, name text, encrypted_value blob, value text)")
+            con.execute("insert into cookies values ('.workbuddy.cn','session','', '')")
+            con.commit()
+            con.close()
+            store = bc.Store("chrome", "Chrome", "chromium", db, base)
+            with mock.patch.object(bc, "list_cookie_stores", return_value=[store]):
+                cands, diags = bc.sniff()
+            self.assertEqual(cands, [])
+            self.assertEqual(diags[0]["status"], "no_session")
+
+    def _usage_caller(self, ok_token="GOOD"):
+        def caller(cookie, body):
+            if ok_token not in cookie:
+                return 401, "{}"
+            return 200, json.dumps({"code": 0, "data": {
+                "total": 0, "data": [], "nextPageToken": None}})
+        return caller
+
+    def test_auto_connect_picks_first_valid_candidate(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            now = quota_history.parse_cn_time("2026-12-23 12:00:00")
+            cands = [("chrome", "Chrome", "session=STALE; session_2=STALE2", "UA-1"),
+                     ("edge", "Edge", "session=GOOD; session_2=GOOD2", "UA-2")]
+            diags = [{"source": "chrome", "label": "Chrome", "status": "ok", "detail": ""},
+                     {"source": "edge", "label": "Edge", "status": "ok", "detail": ""}]
+            h = quota_history.UsageHistory(
+                td / "h.jsonl", td / "a.json", caller=self._usage_caller(),
+                sniffer=lambda: (cands, diags), now=lambda: now,
+                earliest="2026-12-01")
+            res = h.auto_connect()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["source"], "edge")
+            self.assertTrue(h.status()["has_auth"])
+            self.assertEqual(h.status()["source"], "edge")
+            self.assertTrue((td / "a.json").exists())
+
+    def test_auto_connect_failure_reports_sources(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            now = quota_history.parse_cn_time("2026-12-23 12:00:00")
+            diags = [{"source": "chrome", "label": "Chrome", "status": "app_bound",
+                      "detail": "v20"}]
+            h = quota_history.UsageHistory(
+                td / "h.jsonl", td / "a.json", caller=self._usage_caller(),
+                sniffer=lambda: ([], diags), now=lambda: now, earliest="2026-12-01")
+            res = h.auto_connect()
+            self.assertFalse(res["ok"])
+            self.assertIn("Chrome", res["error"])
+            self.assertEqual(res["sources"], diags)
+
+    def test_browser_login_watcher_saves_session(self):
+        from backend import browser_cookies as bc
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            now = quota_history.parse_cn_time("2026-12-23 12:00:00")
+            polls = {"n": 0}
+
+            def fake_sniff(host=bc.HOST):
+                polls["n"] += 1
+                if polls["n"] < 2:
+                    return None, {"status": "no_session"}
+                return ("session=GOOD3; session_2=GOOD4",
+                        {"status": "ok", "ua": "UA-LOGIN"})
+
+            closed = {}
+            h = quota_history.UsageHistory(
+                td / "h.jsonl", td / "a.json", caller=self._usage_caller(),
+                now=lambda: now, earliest="2026-12-01", login_timeout=15,
+                browser_launcher=lambda url: {"pid": 4242, "browser": "Chrome",
+                                              "profile_dir": str(td)})
+            with mock.patch.object(bc, "sniff_login_profile", side_effect=fake_sniff), \
+                    mock.patch.object(bc, "pid_alive", return_value=True), \
+                    mock.patch.object(bc, "close_browser", side_effect=lambda pid: closed.update(pid=pid)):
+                st = h.start_browser_login()
+                self.assertEqual(st["state"], "waiting")
+                for _ in range(40):
+                    time.sleep(0.2)
+                    if h.login_state()["state"] != "waiting":
+                        break
+            self.assertEqual(h.login_state()["state"], "done")
+            self.assertEqual(closed.get("pid"), 4242)
+            self.assertTrue(h.status()["has_auth"])
+            self.assertEqual(h.status()["source"], "browser")
+            saved = json.loads((td / "a.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved.get("ua"), "UA-LOGIN")
+
+    def test_browser_login_window_closed_without_session(self):
+        from backend import browser_cookies as bc
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            now = quota_history.parse_cn_time("2026-12-23 12:00:00")
+            h = quota_history.UsageHistory(
+                td / "h.jsonl", td / "a.json", caller=self._usage_caller(),
+                now=lambda: now, login_timeout=15,
+                browser_launcher=lambda url: {"pid": 4243, "browser": "Chrome"})
+            with mock.patch.object(bc, "sniff_login_profile",
+                                   return_value=(None, {"status": "no_session"})), \
+                    mock.patch.object(bc, "pid_alive", return_value=False), \
+                    mock.patch.object(bc, "close_browser"):
+                h.start_browser_login()
+                for _ in range(40):
+                    time.sleep(0.2)
+                    if h.login_state()["state"] != "waiting":
+                        break
+            self.assertEqual(h.login_state()["state"], "failed")
+            self.assertIn("登录窗口", h.login_state()["error"])
+
+    def test_chromium_ua_matches_platform_and_browser(self):
+        from backend import browser_cookies as bc
+        with mock.patch.object(bc, "platform_token", return_value="Windows NT 10.0; Win64; x64"):
+            self.assertEqual(
+                bc.chromium_ua("chrome", "159.0.8154.108"),
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
+            self.assertEqual(
+                bc.chromium_ua("edge", "159.0.4402.72"),
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0")
+        with mock.patch.object(bc, "platform_token", return_value="Macintosh; Intel Mac OS X 10_15_7"):
+            self.assertEqual(
+                bc.chromium_ua("chrome", "131"),
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+    def test_store_user_agent_from_local_state_and_saved_file(self):
+        from backend import browser_cookies as bc
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "User Data"
+            base.mkdir(parents=True)
+            (base / "Local State").write_text(json.dumps(
+                {"browser": {"shortcut_migration_version": "159.0.8154.108"}}),
+                encoding="utf-8")
+            db = base / "Default" / "Network" / "Cookies"
+            store = bc.Store("edge", "Edge", "chromium", db, base)
+            self.assertEqual(bc.store_user_agent(store), bc.chromium_ua("edge", "159"))
+            login = bc.Store("browser-login", "登录窗口", "chromium", db, base)
+            self.assertEqual(bc.store_user_agent(login), bc.chromium_ua("chrome", "159"))
+            bc.save_profile_ua(base, "UA-PINNED")
+            self.assertEqual(bc.store_user_agent(login), "UA-PINNED")
+
+    def test_login_browser_pins_explicit_user_agent(self):
+        from backend import browser_cookies as bc
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            seen = {}
+
+            class FakeProc:
+                pid = 777
+
+            def fake_popen(args, **kwargs):
+                seen["args"] = args
+                return FakeProc()
+
+            with mock.patch.object(bc, "find_browser",
+                                   return_value=("Chrome", td / "chrome.exe")), \
+                    mock.patch.object(bc, "login_profile_dir", return_value=td), \
+                    mock.patch.object(bc, "subprocess") as sp:
+                sp.DEVNULL = -3
+                sp.Popen.side_effect = fake_popen
+                info = bc.launch_login_browser("https://www.workbuddy.cn/profile/usage")
+            ua = info["ua"]
+            self.assertTrue(ua.startswith("Mozilla/5.0 ("))
+            self.assertIn(f"--user-agent={ua}", seen["args"])
+            self.assertEqual(bc.load_profile_ua(td), ua)
+
+    def test_probe_and_save_use_candidate_user_agent(self):
+        from backend import browser_cookies as bc
+        calls = []
+
+        def fake_caller(cookie, body, ua=None, timeout=30.0):
+            calls.append((cookie, ua))
+            if ua != "UA-GOOD":
+                return 401, '{"error":"invalid_token"}'
+            return 200, json.dumps({"code": 0, "data": {
+                "total": 0, "data": [], "nextPageToken": None}})
+
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            now = quota_history.parse_cn_time("2026-12-23 12:00:00")
+            cands = [("chrome", "Chrome", "session=BAD; session_2=BAD2", "UA-BAD"),
+                     ("edge", "Edge", "session=GOOD; session_2=GOOD2", "UA-GOOD")]
+            with mock.patch.object(quota_history, "default_caller", fake_caller):
+                h = quota_history.UsageHistory(
+                    td / "h.jsonl", td / "a.json", sniffer=lambda: (cands, []),
+                    now=lambda: now, earliest="2026-12-01")
+                res = h.auto_connect()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["source"], "edge")
+            self.assertIn(("session=BAD; session_2=BAD2", "UA-BAD"), calls)
+            self.assertTrue(all(ua == "UA-GOOD" for _, ua in calls[1:]))
+            saved = json.loads((td / "a.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved.get("ua"), "UA-GOOD")
+
+    def test_parse_request_row_keeps_all_account_fields(self):
+        row = quota_history.parse_request_row({
+            "requestId": "abc", "credit": 1.5, "model": "deepseek-v4.1-flash",
+            "requestTime": "2026-12-23 15:03:59", "client": "WorkBuddy",
+            "appType": "codebuddy", "agentPurpose": "chat",
+            "input": "line1\n  line2  ", "inputTrunc": "line1 line2"})
+        self.assertEqual(row["r"], "abc")
+        self.assertEqual(row["id"], f"abc:{int(quota_history.parse_cn_time('2026-12-23 15:03:59'))}")
+        self.assertEqual(row["cl"], "WorkBuddy")
+        self.assertEqual(row["ap"], "codebuddy")
+        self.assertEqual(row["pu"], "chat")
+        self.assertEqual(row["in"], "line1 line2")
+
+    def test_fetch_window_keeps_distinct_rows_sharing_request_id(self):
+        # The backend reuses one requestId for separate sub-requests; only the
+        # exact same requestId + timestamp (page-boundary repeat) is a duplicate.
+        payload = [
+            {"requestId": "same", "credit": 10.3, "model": "m", "requestTime": "2026-12-22 16:02:59"},
+            {"requestId": "same", "credit": 81.58, "model": "m", "requestTime": "2026-12-22 15:59:59"},
+            {"requestId": "same", "credit": 10.3, "model": "m", "requestTime": "2026-12-22 16:02:59"},
+        ]
+
+        def caller(cookie, body):
+            return 200, json.dumps({"code": 0, "data": {
+                "total": len(payload), "data": payload, "nextPageToken": None}})
+
+        rows = quota_history.fetch_window(
+            "session=S; session_2=S2",
+            quota_history.cn_datetime(quota_history.parse_cn_time("2026-12-22 00:00:00")),
+            quota_history.cn_datetime(quota_history.parse_cn_time("2026-12-22 23:59:59")),
+            caller=caller)
+        self.assertEqual(len(rows), 2)
+        self.assertAlmostEqual(sum(r["c"] for r in rows), 91.88, places=2)
+
+    def test_merge_updates_revised_rows_without_duplicating(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            h = quota_history.UsageHistory(td / "h.jsonl", td / "a.json",
+                                           auto_import=False, now=lambda: 100.0)
+            raw = {"requestId": "r1", "credit": 1.0, "model": "m",
+                   "requestTime": "2026-12-23 10:00:00", "client": "WorkBuddy"}
+            self.assertEqual(h._merge([quota_history.parse_request_row(raw)]), 1)
+            raw2 = dict(raw, credit=2.5, input="hello")
+            self.assertEqual(h._merge([quota_history.parse_request_row(raw2)]), 0)
+            self.assertEqual(len(h.rows), 1)
+            row = next(iter(h.rows.values()))
+            self.assertEqual(row["c"], 2.5)
+            self.assertEqual(row["in"], "hello")
+            h2 = quota_history.UsageHistory(td / "h.jsonl", td / "a.json", auto_import=False)
+            self.assertEqual(len(h2.rows), 1)
+            self.assertEqual(next(iter(h2.rows.values()))["c"], 2.5)
+
+    def test_legacy_rows_migrate_to_composite_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            t0 = quota_history.parse_cn_time("2026-12-23 10:00:00")
+            (td / "h.jsonl").write_text(json.dumps(
+                {"id": "r1", "t": t0, "c": 1.0, "m": "m"}) + "\n", encoding="utf-8")
+            h = quota_history.UsageHistory(td / "h.jsonl", td / "a.json", auto_import=False)
+            self.assertIn(f"r1:{int(t0)}", h.rows)
+            row = h.rows[f"r1:{int(t0)}"]
+            self.assertEqual(row["r"], "r1")
+            self.assertEqual(row["cl"], "")
+
+    def test_account_stats_aggregates_window(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            h = quota_history.UsageHistory(td / "h.jsonl", td / "a.json", auto_import=False)
+            rows = [
+                {"requestId": "a1", "credit": 10.0, "model": "deepseek-v4.1-flash",
+                 "requestTime": "2026-12-23 09:00:00", "client": "WorkBuddy", "input": "hi"},
+                {"requestId": "a2", "credit": 0.0, "model": "hy4-flash-free",
+                 "requestTime": "2026-12-23 10:00:00", "client": "WorkBuddy"},
+                {"requestId": "a3", "credit": 30.0, "model": "deepseek-v4.1-flash",
+                 "requestTime": "2026-12-23 11:00:00", "client": "CodeBuddy"},
+                {"requestId": "a4", "credit": 5.0, "model": "deepseek-v4.1-flash",
+                 "requestTime": "2026-12-22 11:00:00", "client": "WorkBuddy"},
+            ]
+            h._merge([quota_history.parse_request_row(r) for r in rows])
+            from_ts = quota_history.parse_cn_time("2026-12-23 00:00:00")
+            to_ts = quota_history.parse_cn_time("2026-12-23 23:59:59")
+            st = h.account_stats(from_ts, to_ts)
+            self.assertEqual(st["source"], "account")
+            self.assertEqual(st["total_requests"], 3)
+            self.assertAlmostEqual(st["total_credits"], 40.0)
+            self.assertAlmostEqual(st["avg_credit"], 13.3333, places=3)
+            self.assertAlmostEqual(st["max_credit"], 30.0)
+            self.assertEqual(st["max_credit_model"], "deepseek-v4.1-flash")
+            self.assertEqual(st["model_count"], 2)
+            self.assertEqual(st["by_model"][0]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(st["by_model"][0]["requests"], 2)
+            self.assertAlmostEqual(st["by_model"][0]["credits"], 40.0)
+            self.assertAlmostEqual(st["by_model"][0]["share_pct"], 100.0)
+            self.assertEqual({c["client"] for c in st["by_client"]}, {"WorkBuddy", "CodeBuddy"})
+            self.assertEqual(len(st["recent"]), 3)
+            self.assertEqual(st["recent"][0]["input"], "hi")
+            self.assertEqual(st["recent"][0]["request_id"], "a1")
+
+    def test_kick_and_settle_pull_rows_immediately(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            calls = {"n": 0}
+            t0 = quota_history.parse_cn_time("2026-12-23 12:00:00")
+
+            def caller(cookie, body):
+                calls["n"] += 1
+                return 200, json.dumps({"code": 0, "data": {
+                    "total": 0, "data": [], "nextPageToken": None}})
+
+            h = quota_history.UsageHistory(
+                td / "h.jsonl", td / "a.json", caller=caller,
+                auto_import=False, earliest="2026-12-01",
+                sync_interval=60.0, kick_gap_s=0.05, settle_interval_s=0.05,
+                settle_window_s=0.6)
+            h.save_auth("session=S; session_2=S2", "manual")
+            h.set_tail_probe(lambda: 5.0)  # live balance ahead of ledger
+            h.start()
+            try:
+                for _ in range(40):
+                    if calls["n"] >= 1:
+                        break
+                    time.sleep(0.05)
+                self.assertGreaterEqual(calls["n"], 1)
+                before = calls["n"]
+                h.kick()
+                for _ in range(40):
+                    if calls["n"] > before:
+                        break
+                    time.sleep(0.05)
+                self.assertGreater(calls["n"], before)
+                # while unsettled, keep re-checking without new kicks
+                mid = calls["n"]
+                for _ in range(40):
+                    if calls["n"] > mid:
+                        break
+                    time.sleep(0.05)
+                self.assertGreater(calls["n"], mid)
+            finally:
+                h.stop()
+                h._thread.join(timeout=3)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestFreeQuotaTracker(unittest.TestCase):
+    def test_record_persists_and_reloads(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "free-quota.json"
+            now = [1000.0]
+            t = free_quota.FreeQuotaTracker(path=path, prober=lambda: None,
+                                            now=lambda: now[0])
+            self.assertIsNone(t.current())
+            q = {"model": "hy4flash-free", "percent": 68, "reset_at": "1798079084",
+                 "shared_models": ["a", "b"]}
+            self.assertTrue(t.record(q, "request"))
+            self.assertEqual(t.current(), q)
+            self.assertEqual(t.meta()["source"], "request")
+            self.assertEqual(t.meta()["age_s"], 0.0)
+            now[0] += 5
+            t2 = free_quota.FreeQuotaTracker(path=path, prober=lambda: None,
+                                             now=lambda: now[0])
+            self.assertEqual(t2.current(), q)
+            self.assertEqual(t2.meta()["source"], "request")
+            self.assertEqual(t2.meta()["age_s"], 5.0)
+            self.assertFalse(t2.record(q, "request"), "unchanged sample is not logged")
+
+    def test_probe_refreshes_and_waits_for_reset(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "free-quota.json"
+            now = [1000.0]
+            calls = []
+
+            def prober():
+                calls.append(now[0])
+                return {"model": "hy4flash-free", "percent": 12, "reset_at": "2000"}
+
+            t = free_quota.FreeQuotaTracker(path=path, probe_interval=600, ttl=120,
+                                            min_gap=30, prober=prober, now=lambda: now[0])
+            self.assertTrue(t.refresh_now())
+            self.assertEqual(calls, [1000.0])
+            self.assertEqual(t.current()["percent"], 12)
+            self.assertEqual(t.meta()["source"], "probe")
+            # Inside the same quota window: never queue another probe (probes
+            # would pollute the account request history).
+            t.maybe_refresh()
+            self.assertFalse(t._force_due)
+            now[0] = 1999.0
+            t.maybe_refresh()
+            self.assertFalse(t._force_due)
+            # Background thread sleeps until just after reset_at.
+            self.assertAlmostEqual(t._next_delay(), 6.0, delta=0.01)
+            # Window rolled over: queue one probe.
+            now[0] = 2006.0
+            t.maybe_refresh()
+            self.assertTrue(t._force_due)
+            self.assertEqual(t._next_delay(), 0.0)
+
+    def test_probe_falls_back_to_ttl_without_reset_at(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "free-quota.json"
+            now = [1000.0]
+
+            def prober():
+                return {"model": "hy4flash-free", "percent": 40}
+
+            t = free_quota.FreeQuotaTracker(path=path, probe_interval=600, ttl=120,
+                                            min_gap=30, prober=prober, now=lambda: now[0])
+            self.assertTrue(t.refresh_now())
+            t.maybe_refresh()
+            self.assertFalse(t._force_due)
+            now[0] += 121
+            t.maybe_refresh()
+            self.assertTrue(t._force_due)
+
+    def test_probe_failure_keeps_last_sample_and_backs_off(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "free-quota.json"
+            now = [1000.0]
+
+            def bad():
+                raise RuntimeError("boom")
+
+            t = free_quota.FreeQuotaTracker(path=path, probe_interval=600, ttl=120,
+                                            min_gap=30, prober=bad, now=lambda: now[0])
+            t.record({"model": "hy4flash-free", "percent": 50}, "request")
+            self.assertFalse(t.refresh_now())
+            self.assertEqual(t.current()["percent"], 50)
+            self.assertIn("boom", t.meta()["error"])
+            self.assertGreater(t._next_delay(), 0.0)
+
+    def test_disabled_tracker_never_probes(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "free-quota.json"
+            calls = []
+            t = free_quota.FreeQuotaTracker(path=path, enabled=False,
+                                            prober=lambda: calls.append(1) or {})
+            self.assertFalse(t.refresh_now())
+            t.kick()
+            t.maybe_refresh()
+            self.assertFalse(t._force_due)
+            self.assertEqual(calls, [])
+
+
+class TestModelSeeding(unittest.TestCase):
+    def test_seed_when_models_file_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "models.json"
+            cat = {"source": "account", "models": [
+                {"id": "auto", "name": "Auto"},
+                {"id": "deepseek-v4.1-flash", "name": "DS"},
+            ]}
+            seeded = models.seed_models_file(path, catalogue=cat)
+            self.assertEqual([m["id"] for m in seeded], ["auto", "deepseek-v4.1-flash"])
+            self.assertTrue(path.exists())
+            self.assertEqual([m["id"] for m in models.load_models(path)],
+                             ["auto", "deepseek-v4.1-flash"])
+
+    def test_seed_skips_curated_models(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "models.json"
+            models.save_models([{"id": "mine", "real_model": "mine"}], path)
+            seeded = models.seed_models_file(path, catalogue={"source": "account", "models": [
+                {"id": "other"}]})
+            self.assertIsNone(seeded)
+            self.assertEqual([m["id"] for m in models.load_models(path)], ["mine"])
+
+    def test_seed_replaces_builtin_auto_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "models.json"
+            models.save_models([{"id": "auto"}], path)
+            seeded = models.seed_models_file(path, catalogue={"source": "product.json", "models": [
+                {"id": "a"}, {"id": "b"}]})
+            self.assertEqual([m["id"] for m in seeded], ["a", "b"])
+
+    def test_seed_without_catalogue_leaves_file_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "models.json"
+            self.assertIsNone(models.seed_models_file(
+                path, catalogue={"source": "none", "models": []}))
+            self.assertFalse(path.exists())
+            self.assertEqual([m["id"] for m in models.load_models(path)], ["auto"])
+
+    def test_models_are_unconfigured_detects_product_seed(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "models.json"
+            models.save_models([{"id": "a"}, {"id": "b"}], path)
+            with mock.patch.object(models, "product_json_model_ids", return_value=["a", "b"]):
+                self.assertTrue(models.models_are_unconfigured(models.load_models(path), path))
+            with mock.patch.object(models, "product_json_model_ids", return_value=["a", "c"]):
+                self.assertFalse(models.models_are_unconfigured(models.load_models(path), path))
+

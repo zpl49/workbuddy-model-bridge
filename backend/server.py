@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs
 
-from . import quota, quota_history, streaming, translate, upstream
+from . import free_quota, quota, quota_history, streaming, translate, upstream
 from .config import EFFORTS, FRONTEND_DIR, GUI_BUILD, MODELS_FILE, UPSTREAM_URL
 from .credentials import delete_api_key, load_api_key, mask_key, save_api_key
 from .diagnose import run_diagnose
-from .models import load_models, save_models, upstream_catalogue
+from .models import (load_models, models_are_unconfigured, save_models,
+                     seed_models_file, upstream_catalogue)
 from .protocol import SSEEncoder, api_error, chat_usage, response_base, response_usage
 from .registry import write_registry
 from .stats import RequestRecord, Stats, apply_upstream
@@ -33,8 +34,17 @@ class Bridge:
         self.stats = Stats()
         self.quota_history = quota_history.UsageHistory()
         self.quota = quota.QuotaTracker(history=self.quota_history)
+        self.free_quota = free_quota.FreeQuotaTracker()
         self.models_file = Path(args.models_file) if args.models_file else MODELS_FILE
         self.models = load_models(self.models_file)
+        # Fresh device: no models.json yet (it is gitignored). Seed it from the
+        # account catalogue / product.json so /v1/models is usable immediately.
+        try:
+            seeded = seed_models_file(self.models_file)
+            if seeded:
+                self.models = seeded
+        except Exception as exc:
+            log(f"model seeding failed: {exc}", "WARN")
         self.port = args.port
         self.base_url = f"http://127.0.0.1:{args.port}/v1"
 
@@ -59,6 +69,12 @@ class Bridge:
         self.models = models
         save_models(models, self.models_file)
         write_registry(self.port, os.getpid(), [m["id"] for m in models])
+
+    def _quota_snapshot(self, range_key: str) -> dict:
+        snap = self.quota.snapshot(range_key)
+        snap["free_quota"] = self.free_quota.current()
+        snap["free_quota_meta"] = self.free_quota.meta()
+        return snap
 
     def _asset(self, name: str) -> Optional[bytes]:
         path = FRONTEND_DIR / name
@@ -178,19 +194,41 @@ class Bridge:
             }, "application/json"
 
         if method == "GET" and p == "/stats":
+            from_ts = to_ts = None
             if "from" in query or "to" in query:
                 try:
                     from_ts = float(query["from"][0]) if "from" in query else None
                     to_ts = float(query["to"][0]) if "to" in query else None
                 except ValueError:
                     return 400, api_error("invalid from/to timestamp"), "application/json"
-                return 200, self.stats.summary_range(from_ts, to_ts), "application/json"
-            return 200, self.stats.summary(), "application/json"
+            local = self.stats.summary_range(from_ts, to_ts)
+            # Account-synced usage (everything workbuddy.cn lists for this
+            # account) is attached alongside the local bridge summary so the
+            # GUI can show both without dropping either source.
+            try:
+                if self.quota_history.status().get("available"):
+                    local["account"] = self.quota_history.account_stats(from_ts, to_ts)
+                else:
+                    local["account"] = None
+            except Exception as exc:
+                log(f"account stats failed: {exc}", "WARN")
+                local["account"] = None
+            # Hy4 Flash free quota: persisted latest sample, refreshed by a
+            # non-blocking minimal probe whenever the cached value is stale.
+            try:
+                fq = self.free_quota.current()
+                if fq:
+                    local["free_quota"] = fq
+                local["free_quota_meta"] = self.free_quota.meta()
+                self.free_quota.maybe_refresh()
+            except Exception as exc:
+                log(f"free quota attach failed: {exc}", "WARN")
+            return 200, local, "application/json"
 
         if method == "GET" and p == "/api/quota":
             range_key = (query.get("range") or [quota.DEFAULT_RANGE])[0]
             try:
-                return 200, self.quota.snapshot(range_key), "application/json"
+                return 200, self._quota_snapshot(range_key), "application/json"
             except ValueError as exc:
                 return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
 
@@ -199,7 +237,11 @@ class Bridge:
             await asyncio.to_thread(self.quota.poll_once)
             self.quota_history.kick()
             try:
-                return 200, self.quota.snapshot(range_key), "application/json"
+                await asyncio.to_thread(self.free_quota.refresh_now)
+            except Exception as exc:
+                log(f"free quota refresh failed: {exc}", "WARN")
+            try:
+                return 200, self._quota_snapshot(range_key), "application/json"
             except ValueError as exc:
                 return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
 
@@ -214,7 +256,7 @@ class Bridge:
             except ValueError as exc:
                 return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
             try:
-                return 200, self.quota.snapshot(range_key), "application/json"
+                return 200, self._quota_snapshot(range_key), "application/json"
             except ValueError as exc:
                 return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
 
@@ -230,22 +272,44 @@ class Bridge:
             except Exception as exc:
                 return 502, api_error(str(exc)[:300], "api_error", "quota_history_sync"), "application/json"
             try:
-                return 200, self.quota.snapshot(range_key), "application/json"
+                return 200, self._quota_snapshot(range_key), "application/json"
+            except ValueError as exc:
+                return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
+
+        if method == "POST" and p == "/api/quota/auth/auto":
+            range_key = (query.get("range") or [quota.DEFAULT_RANGE])[0]
+            res = await asyncio.to_thread(self.quota_history.auto_connect)
+            if not res.get("ok"):
+                return 400, api_error(str(res.get("error") or "自动连接失败"),
+                                      "invalid_request_error", "quota_auth"), "application/json"
+            log(f"quota history auto-connected source={res.get('source')}")
+            try:
+                return 200, self._quota_snapshot(range_key), "application/json"
             except ValueError as exc:
                 return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
 
         if method == "POST" and p == "/api/quota/auth/import-chrome":
+            # Legacy alias for the automatic local login-state import.
             range_key = (query.get("range") or [quota.DEFAULT_RANGE])[0]
+            res = await asyncio.to_thread(self.quota_history.auto_connect)
+            if not res.get("ok"):
+                return 400, api_error(str(res.get("error") or "自动连接失败"),
+                                      "invalid_request_error", "quota_auth"), "application/json"
             try:
-                await asyncio.to_thread(self.quota_history.import_chrome_and_sync)
-            except ValueError as exc:
-                return 400, api_error(str(exc), "invalid_request_error", "quota_auth"), "application/json"
-            except Exception as exc:
-                return 502, api_error(str(exc)[:300], "api_error", "quota_history_sync"), "application/json"
-            try:
-                return 200, self.quota.snapshot(range_key), "application/json"
+                return 200, self._quota_snapshot(range_key), "application/json"
             except ValueError as exc:
                 return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"
+
+        if method == "POST" and p == "/api/quota/auth/browser-login":
+            state = await asyncio.to_thread(self.quota_history.start_browser_login)
+            if state.get("state") == "failed" and not state.get("browser"):
+                return 400, api_error(str(state.get("error") or "无法打开登录窗口"),
+                                      "invalid_request_error", "quota_login"), "application/json"
+            return 200, {"ok": True, "login": state}, "application/json"
+
+        if method == "GET" and p == "/api/quota/auth/sources":
+            info = await asyncio.to_thread(self.quota_history.refresh_sources)
+            return 200, info, "application/json"
 
         if method in ("GET", "HEAD") and p in ("/", "/gui", "/index.html"):
             html = self._asset("index.html")
@@ -309,6 +373,19 @@ class Bridge:
                 return 400, api_error("key is required", "invalid_request_error", "missing_key"), "application/json"
             masked = save_api_key(key)
             log(f"API key saved: {masked}")
+            # If the exposed list is still the unconfigured fallback (or the
+            # product.json seed), upgrade it to the account catalogue now that
+            # a key is available.
+            if models_are_unconfigured(self.models, self.models_file):
+                try:
+                    seeded = await asyncio.to_thread(
+                        seed_models_file, self.models_file, True)
+                    if seeded:
+                        self.models = seeded
+                        write_registry(self.port, os.getpid(),
+                                       [m["id"] for m in self.models])
+                except Exception as exc:
+                    log(f"model re-seed after key save failed: {exc}", "WARN")
             return 200, {"ok": True, "masked": masked}, "application/json"
 
         if method == "DELETE" and p == "/api/key":
@@ -427,6 +504,11 @@ class Bridge:
             rec.status = "error"
             rec.error = "client disconnected"
         self.stats.add(rec)
+        if rec.free_quota:
+            try:
+                self.free_quota.record(rec.free_quota, "request")
+            except Exception as exc:
+                log(f"free quota record failed: {exc}", "WARN")
         if rec.credits or rec.status != "ok":
             self.quota.kick()
         usage = rec.usage

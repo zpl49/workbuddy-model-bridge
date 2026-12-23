@@ -29,7 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 IGNORE = shutil.ignore_patterns("state", "__pycache__", "*.pyc", ".DS_Store", ".git",
-                                "generated-images")
+                                "generated-images", "models.json", "runtime")
 
 
 class Report:
@@ -209,6 +209,7 @@ def main() -> int:
         report.check("fresh copy created", True, str(fresh))
         report.check("no pre-existing state/api-key.txt", not (fresh / "state" / "api-key.txt").exists())
         report.check("no pre-existing state/bridge.json", not (fresh / "state" / "bridge.json").exists())
+        report.check("no pre-existing models.json", not (fresh / "models.json").exists())
         py = pick_python(fresh)
         report.check("python runtime available", Path(py).exists(), py)
         print()
@@ -232,8 +233,12 @@ def main() -> int:
         report.check("GET / 200", status == 200)
         report.check("html has no unreplaced build token", "__GUI_BUILD__" not in html)
         report.check("html references app.js", "app.js" in html)
-        report.check("html exposes ttft and add-row controls",
-                     "首字" in html and "addRow()" in html)
+        report.check("html exposes add-row control", "addRow()" in html)
+        st, raw, _ = http(opener, "GET", f"{base}/app.js")
+        js = raw.decode(errors="replace")
+        report.check("frontend assets expose usage tabs and ttft",
+                     st == 200 and "首字" in js and "setUsageTab" in js
+                     and "renderAccountStats" in js and "Hy4 免费额度" in js)
 
         for asset, ctype_part in (("style.css", "text/css"), ("app.js", "javascript")):
             st, _, ct = http(opener, "GET", f"{base}/{asset}")
@@ -250,6 +255,14 @@ def main() -> int:
         up = parse_json(raw) or {}
         report.check("GET /api/upstream-models", st == 200 and len(up.get("data", [])) > 0,
                      f"{len(up.get('data', []))} models")
+        if up.get("data"):
+            seeded = parse_json((fresh / "models.json").read_bytes()) if (fresh / "models.json").exists() else None
+            seeded_ids = [m.get("id") for m in (seeded or {}).get("models", [])]
+            report.check("first run seeds models.json from catalogue",
+                         bool(seeded_ids) and len(seeded_ids) >= len(up.get("data", [])),
+                         f"{len(seeded_ids)} seeded from {up.get('source')}")
+        else:
+            report.skip("first run seeds models.json from catalogue", "no catalogue source on this machine")
 
         st, raw, _ = http(opener, "GET", base + "/v1/models")
         vl = parse_json(raw) or {}
@@ -327,6 +340,22 @@ def main() -> int:
             st, raw, _ = http(opener, "GET", base + "/api/key-status")
             report.check("key-status shows file source", parse_json(raw).get("source") == "state/api-key.txt")
 
+            # Saving the first key must upgrade an unconfigured model list to
+            # the account catalogue without any manual GUI step.
+            st, raw, _ = http(opener, "GET", base + "/api/config")
+            cfg = parse_json(raw) or {}
+            st, raw, _ = http(opener, "GET", base + "/api/upstream-models?refresh=1")
+            up2 = parse_json(raw) or {}
+            if up2.get("source") == "account":
+                got_ids = [m["id"] for m in cfg.get("models", [])]
+                want_ids = [m["id"] for m in up2.get("data", [])]
+                report.check("key save seeds models.json from account catalogue",
+                             got_ids == want_ids and len(got_ids) > 1,
+                             f"{len(got_ids)} models, first={got_ids[:3]}")
+            else:
+                report.skip("key save seeds models.json from account catalogue",
+                            f"catalogue source={up2.get('source')}")
+
             st, raw, _ = http(opener, "POST", base + "/api/diagnose", timeout=120)
             diag = parse_json(raw) or {}
             report.check("diagnose overall ok", st == 200 and diag.get("overall") == "ok",
@@ -362,7 +391,13 @@ def main() -> int:
                          and (qc.get("cycle") or {}).get("start_ts") is not None
                          and abs(qch.get("x0", 0) - (qc.get("cycle") or {}).get("start_ts", -1)) < 1)
 
-            model_id = (cfg.get("models") or [{"id": "auto"}])[0]["id"]
+            # Pick a deterministic paid model (auto routes to the free Hy4
+            # model, which legitimately reports 0 credits and may answer with
+            # reasoning only for non-stream "say hi").
+            model_ids = [m["id"] for m in cfg.get("models", [])]
+            model_id = next((i for i in model_ids if i == "deepseek-v4.1-flash"), None) \
+                or next((i for i in model_ids if i not in ("auto", "hy4flash-free")), None) \
+                or (model_ids[0] if model_ids else "auto")
             # Streaming Responses (plain text)
             body = {"model": model_id, "stream": True, "store": False,
                     "include": ["reasoning.encrypted_content"],

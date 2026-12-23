@@ -21,18 +21,27 @@ echo.
 REM ---- stage 0: environment check ----
 echo [0] environment
 REM Python resolution: WORKBUDDY_PYTHON -> project runtime -> WorkBuddy bundled
-REM Python -> py launcher -> PATH. Works without Python on PATH.
+REM Python -> WorkBuddy app vendor Python -> py launcher -> PATH. Every
+REM candidate is validated (exists + Python 3.10+) before being accepted, so
+REM stale/being-deleted WorkBuddy version dirs are skipped automatically.
 set "PYEXE="
-if defined WORKBUDDY_PYTHON if exist "%WORKBUDDY_PYTHON%" set "PYEXE=%WORKBUDDY_PYTHON%"
-if not defined PYEXE if exist "%DIR%runtime\python\bin\python.exe" set "PYEXE=%DIR%runtime\python\bin\python.exe"
-if not defined PYEXE if exist "%DIR%runtime\python\python.exe" set "PYEXE=%DIR%runtime\python\python.exe"
-if not defined PYEXE if exist "%USERPROFILE%\.workbuddy\binaries\python\versions\current\bin\python.exe" set "PYEXE=%USERPROFILE%\.workbuddy\binaries\python\versions\current\bin\python.exe"
-if not defined PYEXE for /d %%d in ("%USERPROFILE%\.workbuddy\binaries\python\versions\*") do (
-  if not defined PYEXE if exist "%%d\bin\python.exe" set "PYEXE=%%d\bin\python.exe"
-  if not defined PYEXE if exist "%%d\python.exe" set "PYEXE=%%d\python.exe"
+if defined WORKBUDDY_PYTHON call :trypy "%WORKBUDDY_PYTHON%"
+call :trypy "%DIR%runtime\python\bin\python.exe"
+call :trypy "%DIR%runtime\python\python.exe"
+call :trypy "%USERPROFILE%\.workbuddy\binaries\python\versions\current\bin\python.exe"
+for /d %%d in ("%USERPROFILE%\.workbuddy\binaries\python\versions\*") do (
+  call :trypy "%%~fd\bin\python.exe"
+  call :trypy "%%~fd\python.exe"
 )
-if not defined PYEXE for /f "delims=" %%i in ('py -3 -c "import sys;print(sys.executable)" 2^>nul') do if not defined PYEXE set "PYEXE=%%i"
-if not defined PYEXE for /f "delims=" %%i in ('where python.exe 2^>nul ^| findstr /v /i "WindowsApps"') do if not defined PYEXE set "PYEXE=%%i"
+for /d %%d in ("%LOCALAPPDATA%\Programs\WorkBuddy\versions\*" "%LOCALAPPDATA%\WorkBuddy\versions\*" "%ProgramFiles%\WorkBuddy\versions\*" "%ProgramW6432%\WorkBuddy\versions\*" "%ProgramFiles(x86)%\WorkBuddy\versions\*") do (
+  call :trypy "%%~fd\resources\vendor\python\python.exe"
+)
+for %%d in (C D E F G) do (
+  for /d %%v in ("%%d:\Program Files\WorkBuddy\versions\*") do call :trypy "%%~fv\resources\vendor\python\python.exe"
+)
+for %%d in (C D E F G) do call :trypy "%%d:\Program Files\WorkBuddy\resources\vendor\python\python.exe"
+for /f "delims=" %%i in ('py -3 -c "import sys;print(sys.executable)" 2^>nul') do call :trypy "%%i"
+for /f "delims=" %%i in ('where python.exe 2^>nul ^| findstr /v /i "WindowsApps"') do call :trypy "%%i"
 
 if not defined PYEXE (
   echo   [FATAL] Python 3.10+ not found. Launch WorkBuddy once, set WORKBUDDY_PYTHON, install Python, or put one in runtime\python\.
@@ -100,6 +109,14 @@ echo  stopped. log: %LOG%
 echo  live port: %DIR%state\bridge.json
 echo ------------------------------------------------------------
 pause
+exit /b 0
+
+:trypy
+set "CAND=%~1"
+if not defined PYEXE if exist "%CAND%" (
+  "%CAND%" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+  if not errorlevel 1 set "PYEXE=%CAND%"
+)
 exit /b 0
 
 :fail

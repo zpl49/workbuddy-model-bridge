@@ -52,75 +52,124 @@
     <span class="tip" id="qnote">实时读取账号用量（workbuddy.cn）· 自动刷新 5s</span>
     <span class="spacer"></span>
     <button id="qsync" onclick="syncQuotaHistory()">同步历史</button>
-    <button id="qauthbtn" onclick="openQuotaAuth()">后台登录态</button>
+    <button id="qauthbtn" onclick="openQuotaAuth()">后台登录态 · 自动</button>
   </div>
 
   <hr class="merge-sep">
   <div class="sec-head usage-head">
     <h3 class="sub">用量统计</h3>
-    <span class="muted" id="statsmeta"></span>
+    <div class="seg" id="usagetabs">
+      <button data-tab="account" class="on" onclick="setUsageTab('account')">账户数据</button>
+      <button data-tab="local" onclick="setUsageTab('local')">本地记录</button>
+    </div>
+    <span class="muted" id="astatsmeta"></span>
+    <span class="muted" id="statsmeta" hidden></span>
     <span class="spacer"></span>
     <button onclick="refreshMerged()">刷新</button>
   </div>
-  <div class="stat" id="statsbox"><div class="tile"><span>加载中</span></div></div>
 
-  <h3 class="sub">模型用量</h3>
-  <div class="tbl-wrap">
-    <table class="usage-table">
-      <thead><tr>
-        <th>模型</th><th class="num">请求</th><th class="num">失败</th>
-        <th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th>
-        <th class="num">命中率</th><th class="num">Credits</th><th class="num">均首字</th><th class="num">均延迟</th>
-      </tr></thead>
-      <tbody id="modelstats"><tr><td colspan="10" class="empty">暂无数据</td></tr></tbody>
-    </table>
-  </div>
+  <div id="usagepanel-account">
+    <div class="stat" id="astatsbox"><div class="tile"><span>加载中</span></div></div>
 
-  <div class="log-head">
-    <h3 class="sub">请求日志</h3>
-    <span class="spacer"></span>
-    <div class="col-filter" id="logcolfilter">
-      <button type="button" id="logcolbtn" onclick="toggleLogColMenu()">显示列 ▾</button>
-      <div class="col-menu" id="logcolmenu" hidden></div>
+    <h3 class="sub">账户模型用量</h3>
+    <div class="tbl-wrap">
+      <table class="usage-table">
+        <thead><tr id="amodelhead">
+          <th>模型</th><th class="num">请求</th><th class="num">Credits</th>
+          <th class="num">占比</th><th class="num">平均单次</th><th class="num">最近使用</th>
+        </tr></thead>
+        <tbody id="amodelstats"><tr><td colspan="6" class="empty">暂无数据</td></tr></tbody>
+      </table>
     </div>
-    <select id="logstatus" onchange="setLogPage(1)">
-      <option value="all">全部状态</option>
-      <option value="ok">成功</option>
-      <option value="error">失败</option>
-    </select>
-    <input id="logsearch" placeholder="模型 / ID / 接口" oninput="setLogPage(1)">
+
+    <div class="log-head">
+      <h3 class="sub">账户请求明细</h3>
+      <span class="spacer"></span>
+      <input id="alogsearch" placeholder="模型 / 客户端 / 摘要 / ID" oninput="setALogPage(1)">
+    </div>
+    <div class="tbl-wrap log-scroll">
+      <table class="usage-table log-table">
+        <thead><tr id="aloghead"></tr></thead>
+        <tbody id="alogbody"><tr><td colspan="7" class="empty">暂无数据</td></tr></tbody>
+      </table>
+    </div>
+    <div class="log-foot">
+      <span class="tip" id="alognote"></span>
+      <span class="spacer"></span>
+      <button id="alogprev" onclick="aLogPage(-1)">上一页</button>
+      <span class="muted" id="alogpage">1 / 1</span>
+      <button id="alognext" onclick="aLogPage(1)">下一页</button>
+    </div>
   </div>
-  <div class="col-tags" id="logcoltags"></div>
-  <div class="tbl-wrap log-scroll" id="logscroll">
-    <table class="usage-table log-table">
-      <thead><tr id="loghead"></tr></thead>
-      <tbody id="logbody"><tr><td colspan="11" class="empty">暂无日志</td></tr></tbody>
-    </table>
-  </div>
-  <div class="log-foot">
-    <span class="tip" id="lognote"></span>
-    <span class="spacer"></span>
-    <button id="logprev" onclick="logPage(-1)">上一页</button>
-    <span class="muted" id="logpage">1 / 1</span>
-    <button id="lognext" onclick="logPage(1)">下一页</button>
+
+  <div id="usagepanel-local" hidden>
+    <div class="stat" id="statsbox"><div class="tile"><span>加载中</span></div></div>
+
+    <h3 class="sub">模型用量</h3>
+    <div class="tbl-wrap">
+      <table class="usage-table">
+        <thead><tr id="modelhead">
+          <th>模型</th><th class="num">请求</th><th class="num">失败</th>
+          <th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th>
+          <th class="num">命中率</th><th class="num">Credits</th><th class="num">均首字</th><th class="num">均延迟</th>
+        </tr></thead>
+        <tbody id="modelstats"><tr><td colspan="10" class="empty">暂无数据</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="log-head">
+      <h3 class="sub">请求日志</h3>
+      <span class="spacer"></span>
+      <div class="col-filter" id="logcolfilter">
+        <button type="button" id="logcolbtn" onclick="toggleLogColMenu()">显示列 ▾</button>
+        <div class="col-menu" id="logcolmenu" hidden></div>
+      </div>
+      <select id="logstatus" onchange="setLogPage(1)">
+        <option value="all">全部状态</option>
+        <option value="ok">成功</option>
+        <option value="error">失败</option>
+      </select>
+      <input id="logsearch" placeholder="模型 / ID / 接口" oninput="setLogPage(1)">
+    </div>
+    <div class="col-tags" id="logcoltags"></div>
+    <div class="tbl-wrap log-scroll" id="logscroll">
+      <table class="usage-table log-table">
+        <thead><tr id="loghead"></tr></thead>
+        <tbody id="logbody"><tr><td colspan="11" class="empty">暂无日志</td></tr></tbody>
+      </table>
+    </div>
+    <div class="log-foot">
+      <span class="tip" id="lognote"></span>
+      <span class="spacer"></span>
+      <button id="logprev" onclick="logPage(-1)">上一页</button>
+      <span class="muted" id="logpage">1 / 1</span>
+      <button id="lognext" onclick="logPage(1)">下一页</button>
+    </div>
   </div>
 </section>
 
 <dialog id="qauthdlg" class="qauth-dlg">
-  <h3>后台历史登录态</h3>
-  <p class="tip">逐笔用量明细来自 workbuddy.cn 账户用量接口，需要网页登录态。在 Chrome 打开
-    <code>https://www.workbuddy.cn/profile/usage</code> 并登录后可点「从 Chrome 读取」；
-    或从开发者工具任一 <code>/billing/</code> 请求的请求头复制完整 Cookie（必须同时包含
-    <code>session</code> 与 <code>session_2</code>）粘贴到下方。Cookie 仅保存在本机
-    <code>state/quota-auth.json</code>（权限 600），只发送给 workbuddy.cn，不写日志。</p>
-  <textarea id="qauthcookie" rows="4" spellcheck="false" placeholder="session=...; session_2=..."></textarea>
+  <h3>连接账号历史</h3>
+  <p class="tip">逐笔用量明细来自 workbuddy.cn 账户用量接口。桥接会自动检测本机登录态
+    （WorkBuddy 桌面端 / Chrome / Edge / Brave / Firefox），校验通过后立即回填全部历史，无需手动配置。
+    登录态仅保存在本机 <code>state/quota-auth.json</code>，只发送给 workbuddy.cn，不写日志。</p>
+  <ul id="qauthsources" class="src-list"></ul>
   <div class="bar" style="margin:10px 0 0">
-    <button class="primary" id="qauthsave" onclick="saveQuotaAuth()">保存并同步</button>
-    <button id="qauthchrome" onclick="importQuotaAuthChrome()">从 Chrome 读取</button>
-    <button onclick="closeQuotaAuth()">取消</button>
+    <button class="primary" id="qauthlogin" onclick="startQuotaBrowserLogin()">打开浏览器登录（一次）</button>
+    <button id="qauthauto" onclick="autoConnectQuotaAuth(false)">重新检测</button>
+    <button onclick="closeQuotaAuth()">关闭</button>
     <span class="spacer"></span>
     <span class="tip" id="qauthmsg"></span>
   </div>
+  <details class="qauth-adv">
+    <summary>高级：手动粘贴 Cookie</summary>
+    <p class="tip">若自动检测不可用，可在浏览器开发者工具任一 <code>/billing/</code> 请求的请求头中复制完整
+      Cookie（必须同时包含 <code>session</code> 与 <code>session_2</code>）粘贴到下方。</p>
+    <textarea id="qauthcookie" rows="4" spellcheck="false" placeholder="session=...; session_2=..."></textarea>
+    <div class="bar" style="margin:8px 0 0">
+      <button id="qauthsave" onclick="saveQuotaAuth()">保存并同步</button>
+    </div>
+  </details>
 </dialog>
 
 <section class="card">
