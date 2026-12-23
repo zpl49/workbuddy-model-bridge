@@ -15,10 +15,10 @@ Codex (agent loop, tools, approvals)
 
 WorkBuddy cannot be plugged directly into Codex or CC Switch today:
 
-- WorkBuddy exposes only `POST https://www.workbuddy.cn/v2/chat/completions`. It is streaming-only (non-stream requests return HTTP 400 code `11101`), there is no Responses endpoint (`/v1/responses`, `/v2/responses` return 404), and there is no model-list endpoint (`/v1/models`, `/v2/models` return 404).
+- WorkBuddy exposes `POST https://www.workbuddy.cn/v2/chat/completions` for chat. It is streaming-only (non-stream requests return HTTP 400 code `11101`), there is no Responses endpoint (`/v1/responses`, `/v2/responses` return 404), and OpenAI-style `/v1/models` or `/v2/models` return 404. The live per-account model catalogue is `GET https://www.workbuddy.cn/v2/enterprises/personal/models`, authenticated with the same API key.
 - Codex 0.178+ requires `wire_api = "responses"`; `wire_api = "chat"` is rejected at startup as no longer supported.
 - The WorkBuddy gateway rejects the exact Codex system prompt with HTTP 400 code `11128` ("Illegal API invocation from an unapproved channel"), and normalizes whitespace before matching, so a raw protocol adapter still fails on the first turn.
-- CC Switch v3.16+ can locally route a generic Chat Completions upstream to Codex, but pointing that route at WorkBuddy still hits the `11128` prompt rejection, cannot discover models, and fails non-stream probes. This bridge adds the WorkBuddy-specific pieces CC Switch does not: prompt-filter neutralization with one retry, streaming-only upstream handling, `product.json` model catalogue and aliases, usage/credit/time-to-first-token statistics, API key management with self-check, and port-drift resilience.
+- CC Switch v3.16+ can locally route a generic Chat Completions upstream to Codex, but pointing that route at WorkBuddy still hits the `11128` prompt rejection, cannot discover models, and fails non-stream probes. This bridge adds the WorkBuddy-specific pieces CC Switch does not: prompt-filter neutralization with one retry, streaming-only upstream handling, per-account model catalogue, usage/credit/time-to-first-token statistics, API key management with self-check, and port-drift resilience.
 
 Without it, WorkBuddy models remain usable only inside the WorkBuddy app; Codex cannot spend your WorkBuddy quota while keeping its own agent loop, tools, approvals and compaction.
 
@@ -27,7 +27,7 @@ Without it, WorkBuddy models remain usable only inside the WorkBuddy app; Codex 
 - **Bundled Python 3.13.12** (`runtime/python/`, trimmed to ~27 MB): no system Python dependency, no global packages, standard library only. Copy the whole directory to another machine and run it directly.
 - **All state stays inside the project** under `state/`: port registry, API key, usage statistics, logs. Nothing is written to `~/.cc-switch/` or any global location.
 - **Git tracking scope**: `/runtime/` (platform-specific local runtime), `/state/` (API key and statistics), and `/models.json` (local model configuration) are excluded by `.gitignore`. On a fresh clone the launchers resolve Python automatically: `WORKBUDDY_PYTHON` -> project `runtime/` -> WorkBuddy's bundled Python (`~/.workbuddy/binaries/python`) -> common absolute paths -> `PATH`. No Python on `PATH` is required.
-- **Model catalogue**: the GUI reads the authoritative WorkBuddy `product.json` (installed with the WorkBuddy desktop app) to populate the model dropdown (~42 chat models). `models.json` is the exposed model list and can be edited in the GUI or by hand. `product.json` is optional: manually configured models still work without it.
+- **Model catalogue**: the GUI dropdown is populated from the WorkBuddy account catalogue (`GET /v2/enterprises/personal/models`, same API key as chat). It lists the models actually enabled for the account, in the curated order of WorkBuddy's `cli` agent (20 models on a standard account: `auto`, `hy4std`, `hy4flash`, `hy4flash-free`, `deepseek-v4.1-flash`, `glm-5.4`, `kimi-k3.1-pro`, ...). Media-only models (image/video tags), disabled models and legacy/alias ids (`default*`, `completion-*`, `*-lkeap`, `*-volc`, `*-taiji`) are filtered out. The response is cached in `state/account-models.json` for 6 hours (keyed to the API key fingerprint); a stale cache is still used when the live call fails, and the installed `product.json` is only a last-resort fallback. `models.json` remains the exposed model list that clients see on `/v1/models`, editable in the GUI or by hand; manually configured models work even when no catalogue is available.
 
 ## Prerequisites (one-time)
 
@@ -51,7 +51,7 @@ workbuddy-model-bridge/
 │   ├── translate.py   Responses/Chat request, tool and usage translation
 │   ├── streaming.py   Responses SSE and Chat SSE emitters, threaded pump
 │   ├── protocol.py    Response shapes, usage formats, SSE encoder
-│   ├── models.py      models.json + product.json model catalogue
+│   ├── models.py      models.json + account model catalogue (cached, product.json fallback)
 │   ├── credentials.py API key storage
 │   ├── stats.py       Request records and persisted statistics
 │   ├── quota.py       Account credit balance tracker + chart series builder
@@ -78,12 +78,12 @@ workbuddy-model-bridge/
 
 | OS | Launch | Python | Model catalogue |
 |---|---|---|---|
-| macOS | Double-click `launch.command` or run `./start.sh` | Project `runtime/`, WorkBuddy bundled Python, `WORKBUDDY_PYTHON`, system paths, or `PATH` | WorkBuddy app bundle `product.json` |
-| Linux | `./start.sh` | Project `runtime/`, WorkBuddy bundled Python (`~/.workbuddy/binaries/python`), `WORKBUDDY_PYTHON`, system paths, or `PATH` | `WORKBUDDY_PRODUCT_JSON` or manual `models.json` |
-| Windows | Double-click `launch.bat` | Project `runtime\python\`, WorkBuddy bundled Python, `WORKBUDDY_PYTHON`, `py -3`, or `PATH` | WorkBuddy install dir or `WORKBUDDY_PRODUCT_JSON` |
+| macOS | Double-click `launch.command` or run `./start.sh` | Project `runtime/`, WorkBuddy bundled Python, `WORKBUDDY_PYTHON`, system paths, or `PATH` | Account API (cached in `state/account-models.json`, `product.json` fallback) |
+| Linux | `./start.sh` | Project `runtime/`, WorkBuddy bundled Python (`~/.workbuddy/binaries/python`), `WORKBUDDY_PYTHON`, system paths, or `PATH` | Account API (cached), `WORKBUDDY_PRODUCT_JSON` fallback, or manual `models.json` |
+| Windows | Double-click `launch.bat` | Project `runtime\python\`, WorkBuddy bundled Python, `WORKBUDDY_PYTHON`, `py -3`, or `PATH` | Account API (cached), WorkBuddy install `product.json` fallback, or manual `models.json` |
 
 - Platform differences are built in: WorkBuddy install discovery switches by OS; launchers verify Python 3.10+ and the script syntax; browsers open via `open` / `start` / `xdg-open`.
-- Environment overrides: `WORKBUDDY_API_KEY`, `WORKBUDDY_UPSTREAM_URL`, `WORKBUDDY_PRODUCT_JSON`, `WORKBUDDY_PYTHON`, `WORKBUDDY_BRIDGE_PORT`, `WORKBUDDY_BRIDGE_TIMEOUT`, `WORKBUDDY_BRIDGE_RETRIES`.
+- Environment overrides: `WORKBUDDY_API_KEY`, `WORKBUDDY_UPSTREAM_URL`, `WORKBUDDY_ACCOUNT_MODELS_URL`, `WORKBUDDY_BRIDGE_ACCOUNT_MODELS`, `WORKBUDDY_ACCOUNT_MODELS_TTL_S`, `WORKBUDDY_PRODUCT_JSON`, `WORKBUDDY_PYTHON`, `WORKBUDDY_BRIDGE_PORT`, `WORKBUDDY_BRIDGE_TIMEOUT`, `WORKBUDDY_BRIDGE_RETRIES`.
 
 ## Tests
 
@@ -124,7 +124,7 @@ Codex keeps its own agent capabilities (shell tool, apply_patch, approvals, plan
 |---|---|---|
 | GET | `/` | **Admin GUI** (opens automatically at launch unless `--no-browser`) |
 | GET | `/api/config` | Current configuration: base URL, endpoints, upstream URL, exposed models, effort levels |
-| GET | `/api/upstream-models` | All chat models from WorkBuddy `product.json` (GUI dropdown source) |
+| GET | `/api/upstream-models` | Account model catalogue for the GUI dropdown (`data` + `source`: `account`, `account-cache`, `product.json`; add `?refresh=1` to bypass the fresh cache) |
 | POST | `/api/models` | Save model configuration to `models.json`, effective immediately |
 | GET | `/health` | Health check, upstream URL, key status, current statistics |
 | GET | `/v1/models` | Exposed model list with context window and capability flags |
@@ -134,7 +134,7 @@ Codex keeps its own agent capabilities (shell tool, apply_patch, approvals, plan
 | POST | `/api/key` | Save API key from GUI to `state/api-key.txt` |
 | DELETE | `/api/key` | Delete the saved key (warns if an environment variable still provides one) |
 | POST | `/api/diagnose` | End-to-end self-check: credentials -> model source -> real upstream call |
-| GET | `/stats` | Usage summary, per-model breakdown, latest 500 request records |
+| GET | `/stats` | Usage summary, per-model breakdown, latest 500 request records; `?from=<epoch>&to=<epoch>` filters the archived request log (`state/requests.jsonl`) to the chosen time window |
 | GET | `/api/quota?range=1h\|6h\|24h\|7d\|30d\|cycle\|all` | Quota snapshot: live balance, burn/ETA metrics, chart series (admin history or ledger fallback) |
 | POST | `/api/quota/refresh` | Poll the live balance immediately, kick history sync, return a fresh snapshot |
 | GET | `/api/quota/history` | Per-request history sync status (row count, coverage, cookie/auth state, last error) |
@@ -203,8 +203,8 @@ Every response includes a `workbuddy_bridge` object:
 
 - Responses `usage`: `input_tokens`, `output_tokens`, `total_tokens`, `input_tokens_details.cached_tokens`, `input_tokens_details.cache_write_tokens`, `output_tokens_details.reasoning_tokens`, `x_details`.
 - Chat `usage`: `prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens`.
-- `/stats` summarizes total requests, failures, success rate, aggregate tokens, cache hit rate, total credits, average latency, average time-to-first-token, per-model breakdown (`by_model`), and the latest 500 request records (`recent`: endpoint, streaming flag, latency, time to first token, usage, credits, finish reason, upstream request id, error).
-- Only usage metadata is persisted in `state/stats.json`; prompt and reply content are never logged or stored.
+- `/stats` summarizes total requests, failures, success rate, aggregate tokens, cache hit rate, total credits, average latency, average time-to-first-token, per-model breakdown (`by_model`), and request records (`recent`: endpoint, streaming flag, latency, time to first token, usage, credits, finish reason, upstream request id, error). With `?from=` / `?to=` (epoch seconds) it answers from the append-only `state/requests.jsonl` archive (up to 20,000 records in the window, 50,000/32-day cap), which is seeded from `state/stats.json` on first run. Without query parameters it keeps the legacy last-500 summary.
+- Only usage metadata is persisted in `state/stats.json` and `state/requests.jsonl`; prompt and reply content are never logged or stored.
 
 ## Prompt cache
 
@@ -221,7 +221,9 @@ Each upstream request logs `route=session|account|none`; a gateway-issued route 
 
 Every upstream request also logs `prefix=new|same+N|diff@N|sys_changed|tools_changed`, the structural relation to the previous payload of the same session. A low-cache request whose `prefix` is `same+N` cannot be explained by a prompt change and points at gateway-side cache routing; `diff@N`, `sys_changed` or `tools_changed` names the prompt position that invalidated the prefix.
 
-## Account quota card
+**Conversation header requirement (Hy4 family)**: `hy4flash-free`, `hy4flash` and `hy4std` only populate and read their prompt cache when the upstream request carries `X-Conversation-ID` or `X-Session-ID` (WorkBuddy's own CLI always sends both). Without them, even a byte-identical repeated prefix returns `prompt_cache_hit_tokens=0` and `original_credit` charges the full prompt, quickly exhausting the independent free quota of `hy4flash-free` and falling through to paid billing. The bridge derives a stable, header-safe UUID from its per-conversation `session_key` (from `prompt_cache_key` / `x-codex-session-id` / `user`) and sends it as both `X-Conversation-ID` and `X-Session-ID`. With the header, a repeated 18k-token prefix drops from `prompt_cache_hit_tokens=0, original_credit=0.33` to `18240` cached tokens and `original_credit=0.01`. Free-model quota state (`quota.percent`, `reset_at`, `shared_models`) is also surfaced as `free_quota` in `/stats` and as a GUI tile.
+
+## Account quota and usage card
 
 The first card of the admin GUI shows the live account credit balance, the full per-request deduction history still present in the WorkBuddy backend, and derived burn-rate / ETA metrics.
 
@@ -254,8 +256,8 @@ Authorization: Bearer <WorkBuddy API Key>
 - **Live tail**: the newest point is the live balance. Credits not yet listed by the usage API (`live credit - listed cycle credits`) are drawn as the final drop at "now" and are added to every burn-rate window.
 - **Views**: `余额` (step line, full range, 0-based), `单次扣减` (one bar per request from the history rows; dense ranges aggregate requests per pixel column), `消耗速率` (rolling credits/hour with a range-dependent window: 5m / 15m / 1h / 6h / 12h).
 - **Ranges**: 1h, 6h, 24h, 7d, 30d, current billing cycle, all records. The range selector is a server query parameter; the view switch is client-side.
-- **Tiles**: current balance and usage percentage; cycle usage with dates and cycle-average rate; burn rate (1-hour window preferred, otherwise 15-minute / 6-hour, with 15m/1h/6h detail); estimated time to exhaustion from the 1-hour rate, shown as `本周期不会耗尽` when the projection crosses the next cycle reset. Burn and ETA are computed from the per-request rows when history is available and from the live ledger otherwise.
-- **Auto refresh**: the GUI fetches `/api/quota` every 5 seconds in the same tick as `/stats`; `立即刷新` polls the live balance immediately and kicks history sync. No page reload is needed after syncing.
+- **Tiles**: current balance (paired with Hy4 free quota in one two-column tile); cycle usage with dates and cycle-average rate; burn rate (1-hour window preferred, otherwise 15-minute / 6-hour, with 15m/1h/6h detail). Burn and ETA are computed from the per-request rows when history is available and from the live ledger otherwise; `eta_s` / `eta_at` remain available in `/api/quota` even though the GUI no longer renders an exhaustion tile.
+- **Merged card**: the first tile of the quota card shows `当前余额` (account credits) and `Hy4 免费额度` (remaining free quota) side by side in one rectangle at the same tile height; the quota chart and the usage summary, per-model table and request log live in one card and share the time-range selector (`近 1 小时` … `全部记录`) and the single 5-second refresh tick (`/api/quota?range=` + `/stats?from=&to=`). The request log uses a bounded inner scroll area (360px) with bottom pagination (20 rows per page), plus a multi-select column dropdown (`显示列`) with 15 selectable fields (time, model, endpoint, status, real cache hit rate, latency, TTFT, input, output, cache, cache miss, credits, original credit, request id, upstream id); the chosen columns are persisted in browser localStorage. Each log row carries the real upstream hit rate (`prompt_cache_hit_tokens / prompt_tokens`), `original_credit` and `prompt_cache_miss_tokens`; `/stats` also exposes `total_original_credit`, `by_model[].original_credit` / `cache_miss`, and per-row `cache_hit_rate_pct`, and `state/bridge.log` prints `orig=` when nonzero.
 - If the API Key is missing or rejected, the card keeps the last good data and shows the error state instead of failing the bridge.
 - Overrides: `WORKBUDDY_QUOTA_URL`, `WORKBUDDY_BRIDGE_QUOTA_STATE`, `WORKBUDDY_BRIDGE_QUOTA_HISTORY`, `WORKBUDDY_BRIDGE_QUOTA_AUTH`, `WORKBUDDY_QUOTA_HISTORY_URL`, `WORKBUDDY_QUOTA_EARLIEST`, `WORKBUDDY_QUOTA_CHROME_IMPORT=0` (disable automatic Chrome cookie import).
 
@@ -272,7 +274,7 @@ This affects only the system message text forwarded upstream; Codex still receiv
 
 ## Privacy
 
-- The bridge does not store or log conversation content. `state/stats.json` holds only usage metadata (tokens, cache reads, credits, timings, model, finish reason, upstream request id). `state/quota-samples.jsonl` holds only account balance samples (timestamp, consumed credits, cycle limit, cycle start) from the WorkBuddy metering endpoint. `state/quota-history.jsonl` holds per-request usage metadata from the account usage API (request id, timestamp, credits, model name) and `state/quota-auth.json` (mode 600) holds the workbuddy.cn session cookies used for that API; cookies are never logged. Both files live under the git-ignored `state/` directory.
+- The bridge does not store or log conversation content. `state/stats.json` and `state/requests.jsonl` hold only usage metadata (tokens, cache reads, credits, timings, model, finish reason, upstream request id). `state/quota-samples.jsonl` holds only account balance samples (timestamp, consumed credits, cycle limit, cycle start) from the WorkBuddy metering endpoint. `state/quota-history.jsonl` holds per-request usage metadata from the account usage API (request id, timestamp, credits, model name) and `state/quota-auth.json` (mode 600) holds the workbuddy.cn session cookies used for that API; cookies are never logged. Both files live under the git-ignored `state/` directory.
 - No WorkBuddy CLI process, tools, or telemetry agents are launched by the bridge. WorkBuddy is called only as a model inference endpoint: the request body is sent to `https://www.workbuddy.cn/v2/chat/completions` exactly as any API provider receives it, and credit consumption is recorded by WorkBuddy.
 - The standalone WorkBuddy desktop app manages its own client behavior; this bridge is not involved in it.
 

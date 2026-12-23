@@ -17,7 +17,7 @@ from . import quota, quota_history, streaming, translate, upstream
 from .config import EFFORTS, FRONTEND_DIR, GUI_BUILD, MODELS_FILE, UPSTREAM_URL
 from .credentials import delete_api_key, load_api_key, mask_key, save_api_key
 from .diagnose import run_diagnose
-from .models import load_models, save_models, upstream_models
+from .models import load_models, save_models, upstream_catalogue
 from .protocol import SSEEncoder, api_error, chat_usage, response_base, response_usage
 from .registry import write_registry
 from .stats import RequestRecord, Stats, apply_upstream
@@ -178,6 +178,13 @@ class Bridge:
             }, "application/json"
 
         if method == "GET" and p == "/stats":
+            if "from" in query or "to" in query:
+                try:
+                    from_ts = float(query["from"][0]) if "from" in query else None
+                    to_ts = float(query["to"][0]) if "to" in query else None
+                except ValueError:
+                    return 400, api_error("invalid from/to timestamp"), "application/json"
+                return 200, self.stats.summary_range(from_ts, to_ts), "application/json"
             return 200, self.stats.summary(), "application/json"
 
         if method == "GET" and p == "/api/quota":
@@ -273,7 +280,12 @@ class Bridge:
             }, "application/json"
 
         if method == "GET" and p == "/api/upstream-models":
-            return 200, {"object": "list", "data": upstream_models()}, "application/json"
+            refresh = (query.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+            cat = upstream_catalogue(refresh=refresh)
+            return 200, {
+                "object": "list", "data": cat["models"], "source": cat["source"],
+                "fetched_at": cat["fetched_at"], "error": cat["error"],
+            }, "application/json"
 
         if method == "POST" and p == "/api/models":
             models = body.get("models")
@@ -401,6 +413,8 @@ class Bridge:
             "finish_reason": agg.get("finish_reason") or "",
             "upstream_id": agg.get("upstream_id") or "",
             "upstream_model": agg.get("upstream_model") or "",
+            "free_quota": translate.quota_from_upstream(agg.get("usage_raw")),
+            "billing": translate.billing_from_upstream(agg.get("usage_raw")),
             "error": None, "ttft_ms": 0, "completed": True,
             "request_id": request_id, "effort": effort,
         }
@@ -419,7 +433,9 @@ class Bridge:
         log(f"{rec.request_id} {rec.endpoint} model={rec.model}→{rec.real_model} "
             f"effort={rec.effort} in={usage['input_tokens']} "
             f"cache={usage['cache_read_input_tokens']} out={usage['output_tokens']} "
-            f"credits={rec.credits:g} ttft={rec.ttft_ms}ms {rec.latency_ms}ms "
+            f"credits={rec.credits:g}"
+            + (f" orig={rec.original_credit:g}" if rec.original_credit else "")
+            + f" ttft={rec.ttft_ms}ms {rec.latency_ms}ms "
             f"{rec.status}" + (f" ({rec.error[:120]})" if rec.error else ""))
 
     def _fail_open(self, rec: RequestRecord, t0: float, exc: BaseException) -> tuple[int, Any, str]:

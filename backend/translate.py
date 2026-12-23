@@ -523,6 +523,53 @@ def usage_from_upstream(raw: Any) -> tuple[dict, float, str]:
     return usage, credit, credit_status
 
 
+def billing_from_upstream(raw: Any) -> Optional[dict]:
+    """Extract the real unbilled credit cost and cache miss/write counters.
+
+    Free models report `credit: 0` but still expose `original_credit` (what the
+    request would have cost) and `prompt_cache_miss_tokens`, which is what
+    consumes the model's independent free quota.
+    """
+    if not isinstance(raw, dict):
+        return None
+    orig = raw.get("original_credit")
+    miss = raw.get("prompt_cache_miss_tokens")
+    write = raw.get("prompt_cache_write_tokens")
+    out = {}
+    if orig is not None:
+        try:
+            out["original_credit"] = float(orig)
+        except (TypeError, ValueError):
+            pass
+    if miss is not None:
+        try:
+            out["cache_miss_tokens"] = max(0, int(miss))
+        except (TypeError, ValueError):
+            pass
+    if write is not None:
+        try:
+            out["cache_write_tokens"] = max(0, int(write))
+        except (TypeError, ValueError):
+            pass
+    return out or None
+
+
+def quota_from_upstream(raw: Any) -> Optional[dict]:
+    """Extract the model-specific free quota state reported by WorkBuddy.
+
+    Free models such as hy4flash-free return a `quota` object with `percent`,
+    `reset_at` and `shared_models` alongside usage, allowing the GUI to show
+    how close the independent quota is to exhaustion.
+    """
+    if not isinstance(raw, dict):
+        return None
+    q = raw.get("quota")
+    if not isinstance(q, dict) or not q:
+        return None
+    out = {k: q.get(k) for k in ("model", "percent", "reset_at", "shared_models") if q.get(k) is not None}
+    return out or None
+
+
 # ---------------------------------------------------------------------------
 # Streaming aggregation (non-stream clients)
 # ---------------------------------------------------------------------------

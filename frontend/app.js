@@ -23,9 +23,25 @@ function copyRaw(text) {
 }
 function copyField(id) { copyRaw($(id).textContent); }
 
-async function loadConfig() {
+let MODELS_DIRTY = false;
+let CONFIG_SEQ = 0;
+
+function markModelsDirty() { MODELS_DIRTY = true; }
+
+function sameModelTable(cur, next) {
+  return cur.length === next.length && cur.every((m, i) => {
+    const n = next[i] || {};
+    return m.id === (n.id || '') && m.name === (n.name || n.id || '')
+      && m.real_model === (n.real_model || null)
+      && m.context_window === (n.context_window || 200000);
+  });
+}
+
+async function loadConfig(forceModels) {
+  const seq = ++CONFIG_SEQ;
   try {
     const d = await (await apiFetch('/api/config')).json();
+    if (seq !== CONFIG_SEQ) return;
     $('status').textContent = '运行中';
     $('status').className = 'badge ok';
     $('port').textContent = ':' + d.port;
@@ -33,32 +49,44 @@ async function loadConfig() {
     $('ep_chat').textContent = d.endpoints.chat;
     $('ep_resp').textContent = d.endpoints.responses;
     $('upstream_url').textContent = d.upstream || '—';
-    renderModels(d.models);
+    // The 30s status poll must never wipe unsaved rows or in-progress edits.
+    if (forceModels || !MODELS_DIRTY) {
+      const next = d.models || [];
+      if (!sameModelTable(readTable(), next)) renderModels(next);
+    }
   } catch (e) {
     $('status').textContent = '离线';
     $('status').className = 'badge';
   }
 }
 
-async function loadUpstream() {
+const UPSTREAM_SRC = { 'account': 'WorkBuddy 账号', 'account-cache': '账号缓存', 'product.json': 'product.json 回退' };
+
+async function loadUpstream(refresh) {
   const s = $('upstream');
+  const prev = s.value;
   s.innerHTML = '<option value="">加载中…</option>';
   try {
-    const d = await (await apiFetch('/api/upstream-models')).json();
+    const d = await (await apiFetch('/api/upstream-models' + (refresh ? '?refresh=1' : ''))).json();
     UPSTREAM = d.data || [];
     if (!UPSTREAM.length) {
       s.innerHTML = '<option value="">无模型</option>';
-      $('srcnote').textContent = 'product.json 不可读';
+      $('srcnote').textContent = d.error ? ('模型列表不可用：' + d.error) : '模型列表不可用';
       $('srcnote').className = 'tip err';
       return;
     }
-    $('srcnote').textContent = 'product.json · ' + UPSTREAM.length + ' 个模型';
-    $('srcnote').className = 'tip';
+    const src = UPSTREAM_SRC[d.source] || d.source || '';
+    let note = src + ' · ' + UPSTREAM.length + ' 个模型';
+    if (d.fetched_at) note += ' · 同步于 ' + new Date(d.fetched_at * 1000).toLocaleString();
+    if (d.source === 'account-cache' && d.error) note += ' · 刷新失败，使用缓存';
+    $('srcnote').textContent = note;
+    $('srcnote').className = d.source === 'product.json' ? 'tip err' : 'tip';
     s.innerHTML = '<option value="">选择模型…</option>' + UPSTREAM.map((m) => {
       const name = (m.name && m.name !== m.id) ? m.name + ' (' + m.id + ')' : m.id;
       const ctx = m.context_window ? Math.round(m.context_window / 1000) + 'k' : '';
       return '<option value="' + esc(m.id) + '">' + esc(name) + (ctx ? ' · ' + ctx : '') + '</option>';
     }).join('');
+    if (prev && [...s.options].some((o) => o.value === prev)) s.value = prev;
   } catch (e) {
     s.innerHTML = '<option value="">加载失败</option>';
     $('srcnote').textContent = '加载失败';
@@ -81,6 +109,7 @@ function addRow() {
   cur.push({ name: '', id: '', real_model: null, context_window: 200000,
              capabilities: ['chat', 'tools', 'reasoning'] });
   renderModels(cur);
+  markModelsDirty();
   flash('已新增一行');
 }
 
@@ -97,7 +126,10 @@ function readTable() {
   }).filter((m) => m.id);
 }
 
-function delRow(i) { $('modelsbody').deleteRow(i); }
+function delRow(i) {
+  $('modelsbody').deleteRow(i);
+  markModelsDirty();
+}
 
 function addFromUpstream() {
   const id = $('upstream').value;
@@ -111,6 +143,7 @@ function addFromUpstream() {
     capabilities: src.capabilities || ['chat', 'tools', 'reasoning'],
   });
   renderModels(cur);
+  markModelsDirty();
   flash('已加入');
 }
 
@@ -124,8 +157,9 @@ async function saveModels() {
     });
     const d = await r.json();
     if (!r.ok) throw new Error(d.error?.message || '保存失败');
+    MODELS_DIRTY = false;
     flash('已保存 ' + models.length + ' 个');
-    await loadConfig();
+    await loadConfig(true);
   } catch (e) { flash('保存失败'); }
 }
 
@@ -184,9 +218,9 @@ function renderStats(d) {
     + tile('成功率', (d.success_rate_pct || 0).toFixed(1) + '%', '窗口 ' + recent.length + ' 条')
     + tile('Token 总量', fmtTok(totalTok), '入 ' + fmtTok(agg.input_tokens) + ' · 出 ' + fmtTok(agg.output_tokens))
     + tile('缓存命中率', (d.cache_hit_rate_pct || 0).toFixed(1) + '%', '缓存读 ' + fmtTok(agg.cache_read_input_tokens))
-    + tile('Credits', fmtCred(d.total_credits), '推理 ' + fmtTok(agg.reasoning_tokens))
+    + tile('Credits', fmtCred(d.total_credits), '原价 ' + fmtCred(d.total_original_credit)
+      + ' · 推理 ' + fmtTok(agg.reasoning_tokens))
     + tile('平均延迟', fmtMs(d.avg_latency_ms), '首字 ' + fmtMs(d.avg_ttft_ms));
-
   const rows = d.by_model || [];
   $('modelstats').innerHTML = rows.length ? rows.map((m) =>
       '<tr>'
@@ -203,6 +237,7 @@ function renderStats(d) {
       + '</tr>').join('')
     : '<tr><td colspan="10" class="empty">暂无数据</td></tr>';
   $('statsmeta').textContent = '更新 ' + fmtClock(new Date().toISOString());
+  if (QUOTA) renderQuotaTiles(QUOTA);
 }
 
 function detailHtml(r) {
@@ -238,8 +273,115 @@ function detailHtml(r) {
   return html;
 }
 
+function realHitRate(r) {
+  if (r.cache_hit_rate_pct != null) return Number(r.cache_hit_rate_pct) || 0;
+  const u = r.usage || {};
+  const inp = Number(u.input_tokens) || 0;
+  return inp ? (Number(u.cache_read_input_tokens) || 0) / inp * 100 : 0;
+}
+
+const LOG_COLS = [
+  { key: 'ts', label: '时间', cls: 'mono', cell: (r) => esc(fmtClock(r.ts)) },
+  { key: 'model', label: '模型', cls: 'mono', cell: (r) => esc(r.real_model || r.model || '—') },
+  { key: 'endpoint', label: '接口', cls: '', cell: (r) => esc(String(r.endpoint || '').replace('/v1/', '') || '—')
+      + (r.streaming ? ' <span class="tag">stream</span>' : '') },
+  { key: 'status', label: '状态', cls: '', cell: (r) => '<span class="pill ' + (r.status === 'ok' ? 'ok' : 'err') + '">'
+      + (r.status === 'ok' ? '成功' : '失败') + '</span>' },
+  { key: 'hit', label: '命中率', cls: 'num', cell: (r) => {
+    const u = r.usage || {};
+    if (!u.input_tokens) return '—';
+    const v = realHitRate(r);
+    return '<span class="' + (v >= 80 ? 'hit-good' : (v > 0 ? 'hit-mid' : 'hit-low')) + '">'
+      + v.toFixed(1) + '%</span>';
+  } },
+  { key: 'latency', label: '延迟', cls: 'num', cell: (r) => esc(fmtMs(r.latency_ms)) },
+  { key: 'ttft', label: '首字', cls: 'num', cell: (r) => esc(r.ttft_ms ? fmtMs(r.ttft_ms) : '—') },
+  { key: 'input', label: '输入', cls: 'num', cell: (r) => esc(fmtTok((r.usage || {}).input_tokens)) },
+  { key: 'output', label: '输出', cls: 'num', cell: (r) => esc(fmtTok((r.usage || {}).output_tokens)) },
+  { key: 'cache', label: '缓存', cls: 'num', cell: (r) => esc(fmtTok((r.usage || {}).cache_read_input_tokens)) },
+  { key: 'miss', label: '未命中', cls: 'num', cell: (r) => esc(r.cache_miss_tokens ? fmtTok(r.cache_miss_tokens) : '—') },
+  { key: 'credits', label: 'Credits', cls: 'num', cell: (r) => esc(fmtCred(r.credits)) },
+  { key: 'orig', label: '原价 Credit', cls: 'num', cell: (r) => esc(r.original_credit ? fmtCred(r.original_credit) : '—') },
+  { key: 'request_id', label: '请求 ID', cls: 'mono', cell: (r) => esc(r.request_id || '—') },
+  { key: 'upstream_id', label: '上游 ID', cls: 'mono', cell: (r) => esc(r.upstream_id || '—') },
+];
+const LOG_PAGE_SIZE = 20;
+const LOG_COL_KEY = 'wb_log_cols';
+let LOG_PAGE = 1;
+let LOG_COLS_ON = [];
+
+function initLogCols() {
+  const saved = (() => {
+    try { return JSON.parse(localStorage.getItem(LOG_COL_KEY) || 'null'); } catch (e) { return null; }
+  })();
+  const valid = new Set(LOG_COLS.map((c) => c.key));
+  const def = ['ts', 'model', 'endpoint', 'status', 'hit', 'latency', 'ttft',
+               'input', 'output', 'cache', 'credits'];
+  LOG_COLS_ON = Array.isArray(saved) && saved.length && saved.every((k) => valid.has(k)) ? saved : def;
+  const menu = $('logcolmenu');
+  if (menu) {
+    menu.innerHTML = LOG_COLS.map((c) =>
+      '<label><input type="checkbox" value="' + c.key + '" ' +
+      (LOG_COLS_ON.includes(c.key) ? 'checked' : '') + ' onchange="onLogColsChange()"> ' +
+      esc(c.label) + '</label>').join('');
+  }
+  document.addEventListener('click', (e) => {
+    const box = $('logcolfilter');
+    if (box && !box.contains(e.target)) closeLogColMenu();
+  });
+  renderLogCols();
+}
+
+function toggleLogColMenu() {
+  const menu = $('logcolmenu');
+  if (menu) menu.hidden = !menu.hidden;
+}
+
+function closeLogColMenu() {
+  const menu = $('logcolmenu');
+  if (menu) menu.hidden = true;
+}
+
+function onLogColsChange() {
+  const menu = $('logcolmenu');
+  const keys = menu ? [...menu.querySelectorAll('input[type=checkbox]:checked')].map((i) => i.value) : [];
+  if (!keys.length) {
+    if (menu) {
+      const box = menu.querySelector('input[value="ts"]');
+      if (box) box.checked = true;
+    }
+    return flash('至少保留一列');
+  }
+  LOG_COLS_ON = LOG_COLS.filter((c) => keys.includes(c.key)).map((c) => c.key);
+  try { localStorage.setItem(LOG_COL_KEY, JSON.stringify(LOG_COLS_ON)); } catch (e) {}
+  LOG_PAGE = 1;
+  renderLogCols();
+  renderLogs();
+}
+
+function renderLogCols() {
+  const btn = $('logcolbtn');
+  if (btn) btn.textContent = '显示列 ' + LOG_COLS_ON.length + '/' + LOG_COLS.length + ' ▾';
+  const tags = $('logcoltags');
+  if (tags) {
+    tags.innerHTML = LOG_COLS_ON.map((k) => {
+      const c = LOG_COLS.find((x) => x.key === k);
+      return c ? '<span class="log-col-tag">' + esc(c.label) + '</span>' : '';
+    }).join('');
+  }
+}
+
+function setLogPage(p) { LOG_PAGE = Math.max(1, Number(p) || 1); renderLogs(); }
+function logPage(delta) { setLogPage(LOG_PAGE + delta); }
+
 function renderLogs() {
   if (!LAST_STATS) return;
+  const cols = LOG_COLS.filter((c) => LOG_COLS_ON.includes(c.key));
+  const head = $('loghead');
+  if (head) {
+    head.innerHTML = cols.map((c) => '<th class="' + c.cls + '">' + esc(c.label) + '</th>').join('')
+      + '<th class="arrow"></th>';
+  }
   const list = (LAST_STATS.recent || []).slice().reverse();
   const status = ($('logstatus') || {}).value || 'all';
   const q = (($('logsearch') || {}).value || '').trim().toLowerCase();
@@ -249,48 +391,49 @@ function renderLogs() {
     return [r.request_id, r.model, r.real_model, r.endpoint, r.upstream_id]
       .some((v) => String(v || '').toLowerCase().includes(q));
   });
-  const LIMIT = 100;
-  const rows = filtered.slice(0, LIMIT);
+  const pages = Math.max(1, Math.ceil(filtered.length / LOG_PAGE_SIZE));
+  if (LOG_PAGE > pages) LOG_PAGE = pages;
+  const start = (LOG_PAGE - 1) * LOG_PAGE_SIZE;
+  const rows = filtered.slice(start, start + LOG_PAGE_SIZE);
+  const span = cols.length + 1;
   $('logbody').innerHTML = rows.length ? rows.map((r) => {
-    const u = r.usage || {};
-    const ok = r.status === 'ok';
     const id = String(r.request_id || '');
     const open = EXPANDED.has(id);
-    const ep = String(r.endpoint || '').replace('/v1/', '');
     let html = '<tr class="log-row" data-id="' + esc(id) + '" onclick="toggleLog(this.dataset.id)">'
-      + '<td class="mono">' + esc(fmtClock(r.ts)) + '</td>'
-      + '<td class="mono">' + esc(r.real_model || r.model || '—') + '</td>'
-      + '<td>' + esc(ep || '—') + (r.streaming ? ' <span class="tag">stream</span>' : '') + '</td>'
-      + '<td><span class="pill ' + (ok ? 'ok' : 'err') + '">' + (ok ? '成功' : '失败') + '</span></td>'
-      + '<td class="num">' + esc(fmtMs(r.latency_ms)) + '</td>'
-      + '<td class="num">' + esc(r.ttft_ms ? fmtMs(r.ttft_ms) : '—') + '</td>'
-      + '<td class="num">' + esc(fmtTok(u.input_tokens)) + '</td>'
-      + '<td class="num">' + esc(fmtTok(u.output_tokens)) + '</td>'
-      + '<td class="num">' + esc(fmtTok(u.cache_read_input_tokens)) + '</td>'
-      + '<td class="num">' + esc(fmtCred(r.credits)) + '</td>'
-      + '<td class="arrow">' + (open ? '▾' : '▸') + '</td>'
-      + '</tr>';
-    if (open) html += '<tr class="log-detail"><td colspan="11">' + detailHtml(r) + '</td></tr>';
+      + cols.map((c) => '<td class="' + c.cls + '">' + c.cell(r) + '</td>').join('')
+      + '<td class="arrow">' + (open ? '▾' : '▸') + '</td></tr>';
+    if (open) html += '<tr class="log-detail"><td colspan="' + span + '">' + detailHtml(r) + '</td></tr>';
     return html;
-  }).join('') : '<tr><td colspan="11" class="empty">无匹配记录</td></tr>';
-  $('lognote').textContent = '共 ' + filtered.length + ' 条'
-    + (filtered.length > LIMIT ? '，显示最近 ' + LIMIT + ' 条' : '')
-    + ' · 点击记录查看详情';
-}
-
-function toggleLog(id) {
-  if (!id) return;
-  if (EXPANDED.has(id)) EXPANDED.delete(id); else EXPANDED.add(id);
-  renderLogs();
+  }).join('') : '<tr><td colspan="' + span + '" class="empty">无匹配记录</td></tr>';
+  $('lognote').textContent = '共 ' + filtered.length + ' 条 · 点击记录查看详情';
+  $('logpage').textContent = LOG_PAGE + ' / ' + pages;
+  $('logprev').disabled = LOG_PAGE <= 1;
+  $('lognext').disabled = LOG_PAGE >= pages;
 }
 
 async function loadStats() {
   try {
-    const d = await (await apiFetch('/stats')).json();
+    const q = QUOTA || {};
+    let url = '/stats';
+    if (q.window_start != null && q.window_end != null) {
+      url += '?from=' + encodeURIComponent(q.window_start)
+        + '&to=' + encodeURIComponent(q.window_end);
+    }
+    const d = await (await apiFetch(url)).json();
     LAST_STATS = d;
     renderStats(d);
     renderLogs();
   } catch (e) {}
+}
+
+async function refreshMerged() {
+  await loadQuota();
+  await loadStats();
+}
+
+async function onRangeChange() {
+  LOG_PAGE = 1;
+  await refreshMerged();
 }
 
 function setKeyStatus(text, cls) {
@@ -468,19 +611,42 @@ function qDur(sec) {
   return Math.max(1, Math.round(sec / 60)) + ' 分钟';
 }
 
-function renderQuotaTiles(d) {
-  const tiles = [];
+function comboBalanceTile(d) {
   const hasData = d.limit != null && d.used != null;
+  let mainLabel = '当前余额', mainVal = '—', mainSub = '等待首次采样';
   if (d.unlimited) {
-    tiles.push(tile('已用额度', hasData ? fmtQ(d.used) : '—', '额度不限'));
+    mainLabel = '已用额度';
+    mainVal = hasData ? fmtQ(d.used) : '—';
+    mainSub = '额度不限';
   } else if (hasData) {
-    tiles.push(tile('当前余额', fmtQ(d.remaining),
-      '额度 ' + fmtQ(d.limit, 0) + ' · 已用 ' + fmtQ(d.used)
-      + (d.used_pct != null ? '（' + d.used_pct.toFixed(1) + '%）' : '')));
-  } else {
-    tiles.push(tile('当前余额', '—', '等待首次采样'));
+    mainVal = fmtQ(d.remaining);
+    mainSub = d.used_pct != null
+      ? '已用 ' + d.used_pct.toFixed(1) + '%'
+      : '额度 ' + fmtQ(d.limit, 0);
   }
+  const fq = (LAST_STATS && LAST_STATS.free_quota) || {};
+  let freeVal = '—', freeSub = '等待请求采样';
+  if (fq.percent != null) {
+    const used = Math.max(0, Math.min(100, Number(fq.percent) || 0));
+    const left = 100 - used;
+    const reset = fq.reset_at
+      ? (Number.isFinite(Number(fq.reset_at))
+        ? new Date(Number(fq.reset_at) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : String(fq.reset_at)) : '';
+    freeVal = left.toFixed(0) + '%';
+    freeSub = '已用 ' + used.toFixed(0) + '%' + (reset ? ' · 重置 ' + reset : '');
+  }
+  const half = (label, val, sub) => '<div class="combo-half"><span>' + esc(label)
+    + '</span><b>' + esc(val) + '</b><small>' + esc(sub) + '</small></div>';
+  return '<div class="tile combo-tile">'
+    + half(mainLabel, mainVal, mainSub)
+    + half('Hy4 免费额度', freeVal, freeSub)
+    + '</div>';
+}
 
+function renderQuotaTiles(d) {
+  const tiles = [comboBalanceTile(d)];
+  const hasData = d.limit != null && d.used != null;
   const cyc = d.cycle || {};
   const cs = String(cyc.start || '').slice(0, 10);
   const ce = String(cyc.end || '').slice(0, 10);
@@ -514,28 +680,6 @@ function renderQuotaTiles(d) {
   }
   tiles.push(tile('消耗速度', speedVal, speedSub));
 
-  if (d.eta_s != null) {
-    const basis = d.eta_basis && Q_BURN_SEC[d.eta_basis]
-      ? ((d.eta_span_s || 0) >= Q_BURN_SEC[d.eta_basis] * 0.8
-        ? '按近 ' + Q_BURN_LABEL[d.eta_basis] + '速度'
-        : '按近 ' + Math.round(d.eta_span_s || 0) + 's 记录外推')
-      : '';
-    const resetLbl = cyc.reset_at ? String(cyc.reset_at).slice(5, 16) : (cyc.reset_ts ? qFmtMDHM(cyc.reset_ts) : '');
-    if (d.eta_s <= 0) {
-      tiles.push(tile('预计耗尽', '已用尽', '余额 ' + fmtQ(d.remaining)));
-    } else if (d.eta_crosses_cycle) {
-      tiles.push(tile('预计耗尽', '本周期不会耗尽',
-        '余额 ' + fmtQ(d.remaining) + (basis ? ' · ' + basis : '') + (resetLbl ? ' · ' + resetLbl + ' 重置' : '')));
-    } else {
-      tiles.push(tile('预计耗尽', qDur(d.eta_s),
-        '余额 ' + fmtQ(d.remaining) + (basis ? ' · ' + basis : '') + (d.eta_at ? ' · 约 ' + qFmtMDHM(Date.parse(d.eta_at) / 1000) : '')));
-    }
-  } else {
-    const quiet = b['1h'] && b['1h'].per_hour === 0;
-    tiles.push(tile('预计耗尽', '—',
-      (d.remaining != null ? '余额 ' + fmtQ(d.remaining) + ' · ' : '')
-      + (quiet ? '近 1 小时无消耗' : '消耗速度不足，无法估算')));
-  }
   $('qtiles').innerHTML = tiles.join('');
 }
 
@@ -853,7 +997,8 @@ async function refreshQuota() {
   if (btn) btn.disabled = true;
   try {
     const r = await apiFetch('/api/quota/refresh?range=' + encodeURIComponent(quotaRange()), { method: 'POST' });
-    if (r.ok) { QUOTA = await r.json(); renderQuota(); }
+    if (r.ok) { QUOTA = await r.json(); renderQuota();
+    await loadStats(); }
   } catch (e) {}
   if (btn) btn.disabled = false;
 }
@@ -863,7 +1008,8 @@ async function syncQuotaHistory() {
   if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
   try {
     const r = await apiFetch('/api/quota/history/sync?full=1&range=' + encodeURIComponent(quotaRange()), { method: 'POST' });
-    if (r.ok) { QUOTA = await r.json(); renderQuota(); }
+    if (r.ok) { QUOTA = await r.json(); renderQuota();
+    await loadStats(); }
   } catch (e) {}
   if (btn) { btn.disabled = false; btn.textContent = '同步历史'; }
 }
@@ -905,6 +1051,7 @@ async function saveQuotaAuth() {
     const body = await r.json().catch(() => ({}));
     if (r.ok) {
       QUOTA = body; renderQuota();
+    await loadStats();
       if (ta) ta.value = '';
       closeQuotaAuth();
     } else {
@@ -922,6 +1069,7 @@ async function importQuotaAuthChrome() {
     const body = await r.json().catch(() => ({}));
     if (r.ok) {
       QUOTA = body; renderQuota();
+    await loadStats();
       closeQuotaAuth();
     } else {
       quotaAuthMsg((body.error && body.error.message) || '读取失败', 'err');
@@ -930,15 +1078,15 @@ async function importQuotaAuthChrome() {
   if (btn) btn.disabled = false;
 }
 
-loadConfig();
+$('modelsbody').addEventListener('input', markModelsDirty);
+initLogCols();
+loadConfig(true);
 loadUpstream();
-loadStats();
 loadKeyStatus();
-loadQuota();
+refreshMerged();
 initQuotaChartHover();
-setInterval(loadStats, 5000);
-setInterval(loadQuota, 5000);
-setInterval(loadConfig, 30000);
+setInterval(refreshMerged, 5000);
+setInterval(() => loadConfig(false), 30000);
 let __qResizeT = 0;
 window.addEventListener('resize', () => {
   clearTimeout(__qResizeT);

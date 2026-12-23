@@ -206,6 +206,17 @@ def _payload_sig(payload: dict) -> tuple[str, str, list[str]]:
     return sys_h, tools_h, msg_h
 
 
+def conversation_id(session_key: str) -> str:
+    """Stable UUID-like conversation id for WorkBuddy's per-session cache.
+
+    Hy4 Flash only populates/reads its prompt cache when the request carries
+    X-Conversation-ID (or X-Session-ID), as WorkBuddy's own CLI does. Derive a
+    stable, header-safe id from the bridge's per-conversation session key.
+    """
+    digest = hashlib.sha256((session_key or "default").encode("utf-8")).hexdigest()[:32]
+    return f"{digest[:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}"
+
+
 def _prefix_annotation(payload: dict, session_key: str) -> str:
     """Describe how this payload's prefix relates to the previous one for the same session.
 
@@ -298,11 +309,14 @@ class UpstreamStream:
                 host, parts.port or 443, timeout=timeout,
                 context=ssl.create_default_context())
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        cid = conversation_id(session_key)
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {key}",
             "Accept": "text/event-stream",
             "Connection": "close",
+            "X-Conversation-ID": cid,
+            "X-Session-ID": cid,
         }
         route_cookie, route_source = resolve_route_cookie(key, session_key)
         if route_cookie:

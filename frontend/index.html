@@ -21,7 +21,7 @@
 
 <section class="card quota-card" id="quota">
   <div class="sec-head quota-head">
-    <h2>账户额度</h2>
+    <h2>账户额度与用量日志</h2>
     <span class="badge" id="qstatus">连接中…</span>
     <span class="muted" id="qmeta">—</span>
     <span class="spacer"></span>
@@ -30,7 +30,7 @@
       <button data-view="delta" onclick="setQuotaView('delta')">单次扣减</button>
       <button data-view="rate" onclick="setQuotaView('rate')">消耗速率</button>
     </div>
-    <select id="qrange" onchange="loadQuota()">
+    <select id="qrange" onchange="onRangeChange()">
       <option value="1h">近 1 小时</option>
       <option value="6h">近 6 小时</option>
       <option value="24h" selected>近 24 小时</option>
@@ -53,6 +53,56 @@
     <span class="spacer"></span>
     <button id="qsync" onclick="syncQuotaHistory()">同步历史</button>
     <button id="qauthbtn" onclick="openQuotaAuth()">后台登录态</button>
+  </div>
+
+  <hr class="merge-sep">
+  <div class="sec-head usage-head">
+    <h3 class="sub">用量统计</h3>
+    <span class="muted" id="statsmeta"></span>
+    <span class="spacer"></span>
+    <button onclick="refreshMerged()">刷新</button>
+  </div>
+  <div class="stat" id="statsbox"><div class="tile"><span>加载中</span></div></div>
+
+  <h3 class="sub">模型用量</h3>
+  <div class="tbl-wrap">
+    <table class="usage-table">
+      <thead><tr>
+        <th>模型</th><th class="num">请求</th><th class="num">失败</th>
+        <th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th>
+        <th class="num">命中率</th><th class="num">Credits</th><th class="num">均首字</th><th class="num">均延迟</th>
+      </tr></thead>
+      <tbody id="modelstats"><tr><td colspan="10" class="empty">暂无数据</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="log-head">
+    <h3 class="sub">请求日志</h3>
+    <span class="spacer"></span>
+    <div class="col-filter" id="logcolfilter">
+      <button type="button" id="logcolbtn" onclick="toggleLogColMenu()">显示列 ▾</button>
+      <div class="col-menu" id="logcolmenu" hidden></div>
+    </div>
+    <select id="logstatus" onchange="setLogPage(1)">
+      <option value="all">全部状态</option>
+      <option value="ok">成功</option>
+      <option value="error">失败</option>
+    </select>
+    <input id="logsearch" placeholder="模型 / ID / 接口" oninput="setLogPage(1)">
+  </div>
+  <div class="col-tags" id="logcoltags"></div>
+  <div class="tbl-wrap log-scroll" id="logscroll">
+    <table class="usage-table log-table">
+      <thead><tr id="loghead"></tr></thead>
+      <tbody id="logbody"><tr><td colspan="11" class="empty">暂无日志</td></tr></tbody>
+    </table>
+  </div>
+  <div class="log-foot">
+    <span class="tip" id="lognote"></span>
+    <span class="spacer"></span>
+    <button id="logprev" onclick="logPage(-1)">上一页</button>
+    <span class="muted" id="logpage">1 / 1</span>
+    <button id="lognext" onclick="logPage(1)">下一页</button>
   </div>
 </section>
 
@@ -110,7 +160,7 @@
     <select id="upstream"><option value="">加载中…</option></select>
     <button class="primary" onclick="addFromUpstream()">加入</button>
     <span class="spacer"></span>
-    <button onclick="loadUpstream()">刷新</button>
+    <button onclick="loadUpstream(true)">刷新</button>
   </div>
   <p class="tip" id="srcnote">…</p>
   <table>
@@ -118,50 +168,6 @@
     <tbody id="modelsbody"></tbody>
   </table>
   <div class="bar" style="margin-top:14px"><button class="primary" onclick="saveModels()">保存</button><button onclick="addRow()">新增</button><span class="muted" id="msg"></span></div>
-</section>
-
-<section class="card" id="usage">
-  <div class="sec-head">
-    <h2>用量与日志</h2>
-    <span class="muted" id="statsmeta"></span>
-    <span class="spacer"></span>
-    <button onclick="loadStats()">刷新</button>
-  </div>
-  <div class="stat" id="statsbox"><div class="tile"><span>加载中</span></div></div>
-
-  <h3 class="sub">模型用量</h3>
-  <div class="tbl-wrap">
-    <table class="usage-table">
-      <thead><tr>
-        <th>模型</th><th class="num">请求</th><th class="num">失败</th>
-        <th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th>
-        <th class="num">命中率</th><th class="num">Credits</th><th class="num">均首字</th><th class="num">均延迟</th>
-      </tr></thead>
-      <tbody id="modelstats"><tr><td colspan="10" class="empty">暂无数据</td></tr></tbody>
-    </table>
-  </div>
-
-  <div class="log-head">
-    <h3 class="sub">请求日志</h3>
-    <span class="spacer"></span>
-    <select id="logstatus" onchange="renderLogs()">
-      <option value="all">全部状态</option>
-      <option value="ok">成功</option>
-      <option value="error">失败</option>
-    </select>
-    <input id="logsearch" placeholder="模型 / ID / 接口" oninput="renderLogs()">
-  </div>
-  <div class="tbl-wrap">
-    <table class="usage-table log-table">
-      <thead><tr>
-        <th>时间</th><th>模型</th><th>接口</th><th>状态</th>
-        <th class="num">延迟</th><th class="num">首字</th><th class="num">输入</th><th class="num">输出</th>
-        <th class="num">缓存</th><th class="num">Credits</th><th></th>
-      </tr></thead>
-      <tbody id="logbody"><tr><td colspan="11" class="empty">暂无日志</td></tr></tbody>
-    </table>
-  </div>
-  <p class="tip" id="lognote"></p>
 </section>
 
 </div>

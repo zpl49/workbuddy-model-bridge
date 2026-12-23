@@ -29,9 +29,10 @@ cd /Users/frank/Work/workbuddy-model-bridge
 . ./bootstrap.sh && find_python "$PWD" && "$PY" -V
 # Expected: a Python 3.10+ path (prefers runtime/, then WorkBuddy bundled Python)
 
-# Optional: authoritative model catalogue from the WorkBuddy app
+# Model catalogue comes from the WorkBuddy account API once an API key is set
+# (cached in state/account-models.json); product.json is only a fallback
 ls "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/product.json" 2>/dev/null \
-  || echo "product.json not found (manual models.json still works)"
+  || echo "product.json not found (fallback only; account API and manual models.json still work)"
 ```
 
 Python resolution order: `WORKBUDDY_PYTHON` -> project `runtime/python/` -> WorkBuddy bundled Python (`~/.workbuddy/binaries/python/versions/*`) -> common absolute locations -> `PATH`. A fresh clone works on a machine where `python3` is not on `PATH`, as long as WorkBuddy has been launched once or `runtime/` is present.
@@ -85,12 +86,12 @@ The admin GUI opens automatically after startup. If it does not, open the GUI UR
 
 ### What the admin GUI provides
 
-- **Account quota (top card)**: live account credit balance (API Key) combined with the full per-request deduction history from the workbuddy.cn usage page (web session cookies `session` + `session_2`, stored in `state/quota-auth.json`, imported from Chrome automatically on macOS or pasted in `后台登录态`). The x axis always spans the whole selected range (1h / 6h / 24h / 7d / 30d / current cycle / all records); the y axis of the balance view starts at 0 and tops out at the historical maximum balance. Views: `余额` (step line at per-request timestamps), `单次扣减` (per-request bars), `消耗速率` (rolling credits/hour). Tiles: current balance, cycle usage and average rate, burn rate, ETA (`本周期不会耗尽` when the projection crosses the cycle reset). Auto refresh every 5 seconds; `立即刷新` polls live balance now; `同步历史` forces a full history rescan.
+- **Account quota (top card)**: live account credit balance (API Key) combined with the full per-request deduction history from the workbuddy.cn usage page (web session cookies `session` + `session_2`, stored in `state/quota-auth.json`, imported from Chrome automatically on macOS or pasted in `后台登录态`). The x axis always spans the whole selected range (1h / 6h / 24h / 7d / 30d / current cycle / all records); the y axis of the balance view starts at 0 and tops out at the historical maximum balance. Views: `余额` (step line at per-request timestamps), `单次扣减` (per-request bars), `消耗速率` (rolling credits/hour). Tiles: current balance (paired with Hy4 free quota), cycle usage and average rate, burn rate; ETA fields stay in `/api/quota` and are not shown as a tile. Auto refresh every 5 seconds; `立即刷新` polls live balance now; `同步历史` forces a full history rescan.
 - **Connection info**: Base URL, Chat/Responses endpoints, default client API key (`local-bridge`), protocol, and the upstream model endpoint, each with one-click copy for CC Switch.
 - **Credentials**: paste and save the WorkBuddy API Key to `state/api-key.txt` (mode 600); show/hide; delete/unbind. If the key comes from an environment variable, the GUI warns that the environment variable still takes precedence.
 - **End-to-end self-check**: checks API key -> model source -> current exposed model -> real upstream call. All green means the bridge is equivalent to a working API provider.
-- **Models**: pick any model from the WorkBuddy `product.json` catalogue (~42 chat models), add it, edit the exposed ID / upstream model / context window, and save to `models.json` with immediate effect. Only the configured models exist by default; there are no hidden built-in defaults beyond a fallback `auto` entry when `models.json` is missing.
-- **Usage & Logs**: summary cards (requests, success rate, tokens, cache hit rate, credits, average latency), per-model usage table, and request logs with status filter, search, and expandable details (request id, upstream model, effort, endpoint/streaming, finish reason, latency, time to first token, credits, cache reads, reasoning tokens, upstream request id, error). Refreshes every 5 seconds.
+- **Models**: pick a model from the WorkBuddy account catalogue (fetched with your API key, cached for 6 hours; refreshed on demand with the Refresh button), add it, edit the exposed ID / upstream model / context window, and save to `models.json` with immediate effect. The dropdown shows the curated model list of WorkBuddy's `cli` agent (balanced quality/speed entry `auto`, `hy4flash`/`hy4flash-free`, `hy4std`, `deepseek-v4.1-flash`, `glm-5.4`, `kimi-k3.1-pro`, and so on); image/video-only models and legacy aliases such as `default-1.x` are never listed. Only the configured models in `models.json` are exposed to clients; there are no hidden built-in defaults beyond a fallback `auto` entry when `models.json` is missing.
+- **Account quota, usage & logs (one card)**: the first tile shows `当前余额` and `Hy4 免费额度` (remaining) side by side in one rectangle; the quota chart, usage summary cards (requests, success rate, tokens, cache hit rate, credits, average latency), per-model usage table, and request log all share the time-range selector and the same 5-second refresh tick. The request log has an internal scrollbar with 20-row pagination at the bottom, a `显示列` multi-select dropdown to choose which columns to show (including real cache hit rate, cache miss and original credit) (choice saved in browser localStorage), status filter, search, and expandable row details (request id, upstream model, effort, endpoint/streaming, finish reason, latency, time to first token, credits, cache reads, reasoning tokens, upstream request id, error).
 
 The Base URL shown in the GUI updates automatically when the port drifts. Saving an API key triggers the self-check automatically.
 
@@ -238,7 +239,7 @@ Ctrl-C
 
 ### Change the model list
 
-- **GUI (recommended)**: choose a model from the WorkBuddy `product.json` dropdown, add it, edit fields, save. Effective immediately and written to `models.json`.
+- **GUI (recommended)**: choose a model from the WorkBuddy account catalogue dropdown (`/api/upstream-models`), add it, edit fields, save. Effective immediately and written to `models.json`.
 - **Manual**: edit `models.json` and restart the service.
 
 ```json
@@ -253,7 +254,7 @@ After saving, refresh the model list in CC Switch to see new models.
 ### View usage
 
 - Live: `curl --noproxy '*' -s http://127.0.0.1:15723/stats`
-- Persisted: `state/stats.json` (usage metadata only; prompt/reply content is never stored)
+- Persisted: `state/stats.json` (recent 500) and `state/requests.jsonl` (range-filtered request archive; usage metadata only, prompt/reply content is never stored)
 - Account balance: `curl --noproxy '*' -s 'http://127.0.0.1:15723/api/quota?range=1h'` or `POST /api/quota/refresh` for an immediate poll; live ledger in `state/quota-samples.jsonl`, per-request history in `state/quota-history.jsonl`; history status via `GET /api/quota/history`, manual full rescan via `POST /api/quota/history/sync?full=1`
 - WorkBuddy account console: authoritative credit/quota view
 
@@ -275,7 +276,8 @@ If the log shows `upstream prompt filter hit; retrying with neutralized system p
 | Port unreachable | The port drifted | Read `state/bridge.json` for the current port |
 | `web_search` tool has no effect | Built-in Responses tools have no Chat Completions equivalent | Use Codex shell/network tools instead; web search is skipped by design |
 | Tool call works in Codex but file changes fail | Sandbox policy (for example macOS `sandbox-exec`) blocked the command | Adjust Codex sandbox/approval settings, not the bridge |
-| Empty model dropdown | `product.json` not found | Install or launch WorkBuddy once, set `WORKBUDDY_PRODUCT_JSON`, or edit `models.json` manually |
+| Empty model dropdown | API key not configured and no cached catalogue / `product.json` fallback | Configure the API key in Credentials, check the note under the dropdown for the failure reason, or edit `models.json` manually |
+| Cache hit rate is 0% for Hy4 models | Upstream requires `X-Conversation-ID` / `X-Session-ID` to enable Hy4 prompt caching; the first request of a new conversation also warms the cache with 0 hits | Keep `prompt_cache_key` / session id stable per conversation so the bridge sends the same conversation header; watch the `Hy4 免费额度` tile in the merged card |
 | Non-stream request feels slow | Upstream is stream-only; bridge aggregates before replying | Use `stream: true` for incremental output |
 
 ### Inspect logs
@@ -294,7 +296,7 @@ WORKBUDDY_BRIDGE_RETRIES=4 ./start.sh
 2. On the target, run `./launch.command` (macOS), `./start.sh` (Linux), or `launch.bat` (Windows). Python is resolved automatically from `runtime/`, WorkBuddy's bundled Python, or the system.
 3. Paste the WorkBuddy API Key in the GUI (or copy `state/api-key.txt`).
 4. Re-configure the provider base URL in CC Switch if the port differs (`state/bridge.json`).
-5. WorkBuddy desktop app is optional: it is only needed for the `product.json` model catalogue and the bundled Python fallback.
+5. WorkBuddy desktop app is optional: it is only needed for the bundled Python fallback (and the `product.json` last-resort catalogue).
 
 ---
 
@@ -309,7 +311,7 @@ WORKBUDDY_BRIDGE_RETRIES=4 ./start.sh
 - **Privacy**: the bridge stores only usage metadata and never logs prompts or replies; inference requests are sent to WorkBuddy as with any API provider.
 - **Stateless Responses**: `previous_response_id` is rejected (HTTP 400); send the full input history each turn.
 - **Stream integrity**: truncated or empty upstream streams end with `response.failed`, never a false `response.completed`.
-- **Cache affinity**: a per-session `tgw_l7_route` cookie keeps prefix cache hits stable, with account-level fallback for new threads and persistence across restarts (`state/routes.json`); changing reasoning effort or the system prefix can still reset the cache. `route=session|account|none` in the log shows which cookie was sent.
+- **Cache affinity**: a per-session `tgw_l7_route` cookie keeps prefix cache hits stable, with account-level fallback for new threads and persistence across restarts (`state/routes.json`); changing reasoning effort or the system prefix can still reset the cache. `route=session|account|none` in the log shows which cookie was sent. Hy4-family models additionally require a stable `X-Conversation-ID` / `X-Session-ID` header, which the bridge derives from the conversation key; without it their independent free quota burns full-price prompt tokens.
 - **Listener scope**: the API is unauthenticated and intended for `127.0.0.1` only.
 
 ---

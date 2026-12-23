@@ -3,7 +3,7 @@ import asyncio
 
 from . import translate, upstream
 from .credentials import load_api_key, mask_key
-from .models import product_config_path, upstream_models
+from .models import upstream_catalogue
 
 
 def _result(checks: list[dict]) -> dict:
@@ -40,12 +40,14 @@ async def run_diagnose(models: list[dict]) -> dict:
         return _result(checks)
     add("ok", "API Key", f"{mask_key(key)} · {source}")
 
-    catalogue = upstream_models()
+    cat = upstream_catalogue()
+    catalogue = cat["models"]
     if catalogue:
-        src = "product.json" if product_config_path() else "other"
+        src = {"account": "WorkBuddy 账号", "account-cache": "账号缓存",
+               "product.json": "product.json 回退"}.get(cat["source"], cat["source"])
         add("ok", "模型源", f"{len(catalogue)} 个模型 · {src}")
     else:
-        add("warn", "模型源", "product.json 不可读（不影响手动配置的模型）")
+        add("warn", "模型源", "模型目录不可用（不影响手动配置的模型）")
 
     if not models:
         add("error", "当前模型", "未配置暴露模型")

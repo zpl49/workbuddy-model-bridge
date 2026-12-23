@@ -16,7 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from backend import config, protocol, quota, quota_history, server, stats, streaming, translate, upstream  # noqa: E402
+from backend import config, models, protocol, quota, quota_history, server, stats, streaming, translate, upstream  # noqa: E402
 
 
 def parse_sse(gen):
@@ -612,6 +612,30 @@ class TestStats(unittest.TestCase):
             self.assertEqual(reloaded.total, 1)
             self.assertEqual(reloaded.summary()["total_credits"], 0.06)
 
+    def test_summary_range_filters_archived_records(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "stats.json"
+            st = stats.Stats(path)
+            for ts, cred in (("2026-01-01T00:00:00+00:00", 1.0),
+                             ("2026-01-02T00:00:00+00:00", 2.0),
+                             ("2026-01-10T00:00:00+00:00", 3.0)):
+                rec = stats.RequestRecord("r" + ts, ts, "demo", "demo", "high", "ok", 100)
+                stats.apply_upstream(rec, {
+                    "usage": {"input_tokens": 100, "output_tokens": 10,
+                              "cache_read_input_tokens": 50,
+                              "cache_creation_input_tokens": 0, "reasoning_tokens": 0},
+                    "credits": cred,
+                })
+                st.add(rec)
+            a = stats._ts_epoch("2026-01-01T12:00:00+00:00")
+            b = stats._ts_epoch("2026-01-03T00:00:00+00:00")
+            s = st.summary_range(a, b)
+            self.assertEqual(s["total_requests"], 1)
+            self.assertEqual(s["total_credits"], 2.0)
+            self.assertEqual(s["window_start"], a)
+            self.assertEqual(s["window_end"], b)
+            self.assertEqual(len(s["recent"]), 1)
+
     def test_legacy_stats_file_still_loads(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "stats.json"
@@ -1154,11 +1178,59 @@ class TestFrontendAssets(unittest.TestCase):
                        "/api/quota/auth", "/api/quota/auth/import-chrome",
                        "setQuotaView", "drawQuotaChart", "loadQuota", "refreshQuota",
                        "syncQuotaHistory", "saveQuotaAuth", "importQuotaAuthChrome",
-                       "setInterval(loadQuota, 5000)"):
+                       "setInterval(refreshMerged, 5000)"):
             self.assertIn(needle, js)
         for word in ("账户额度", "余额", "单次扣减", "消耗速率", "本计费周期",
                      'value="30d"', "同步历史", "后台登录态", "qauthdlg"):
             self.assertIn(word, html)
+
+    def test_model_table_poll_never_overwrites_unsaved_edits(self):
+        js = (ROOT / "frontend/app.js").read_text()
+        for needle in ("MODELS_DIRTY", "markModelsDirty", "sameModelTable",
+                       "setInterval(() => loadConfig(false), 30000)",
+                       "if (forceModels || !MODELS_DIRTY)",
+                       "addEventListener('input', markModelsDirty)"):
+            self.assertIn(needle, js)
+        self.assertNotIn("setInterval(loadConfig, 30000)", js)
+
+    def test_eta_tile_removed(self):
+        js = (ROOT / "frontend/app.js").read_text()
+        self.assertNotIn("预计耗尽", js)
+
+    def test_free_quota_tile_shows_remaining_balance(self):
+        js = (ROOT / "frontend/app.js").read_text()
+        self.assertIn("Hy4 免费额度", js)
+        self.assertIn("const left = 100 - used;", js)
+        self.assertIn("'已用 ' + used.toFixed(0)", js)
+
+    def test_merged_card_range_sync_and_log_controls(self):
+        html = (ROOT / "frontend/index.html").read_text()
+        js = (ROOT / "frontend/app.js").read_text()
+        css = (ROOT / "frontend/style.css").read_text()
+        self.assertIn("<h2>账户额度与用量日志</h2>", html)
+        self.assertNotIn('id="usage"', html)
+        for needle in ('id="qrange" onchange="onRangeChange()"', 'id="logcolfilter"',
+                       'id="logcolmenu"', 'id="logscroll"', 'id="logprev"', 'id="lognext"'):
+            self.assertIn(needle, html)
+        for needle in ("function onRangeChange()", "function refreshMerged()",
+                       "window_start", "LOG_PAGE_SIZE = 20", "toggleLogColMenu",
+                       "onLogColsChange", "realHitRate", "setInterval(refreshMerged, 5000)"):
+            self.assertIn(needle, js)
+        self.assertIn(".log-scroll { max-height: 360px", css)
+
+    def test_balance_combo_tile_in_quota_card(self):
+        html = (ROOT / "frontend/index.html").read_text()
+        js = (ROOT / "frontend/app.js").read_text()
+        css = (ROOT / "frontend/style.css").read_text()
+        self.assertNotIn('id="balance"', html)
+        self.assertIn("function comboBalanceTile(d)", js)
+        self.assertIn("const tiles = [comboBalanceTile(d)];", js)
+        self.assertIn("'当前余额'", js)
+        self.assertIn("Hy4 免费额度", js)
+        self.assertNotIn("function renderBalance()", js)
+        self.assertIn(".combo-tile { grid-column: span 2; display: flex;", css)
+        self.assertIn(".combo-half + .combo-half { border-left:", css)
+        self.assertNotIn(".combo-row", css)
 
     def test_assets_do_not_reference_removed_cli_or_privacy(self):
         for name in ("index.html", "app.js"):
@@ -1424,6 +1496,216 @@ class TestWorkBuddyDiscovery(unittest.TestCase):
                     os.environ.pop("WORKBUDDY_PRODUCT_JSON", None)
                 else:
                     os.environ["WORKBUDDY_PRODUCT_JSON"] = old
+
+
+class TestAccountCatalogue(unittest.TestCase):
+    PAYLOAD = {
+        "code": 0,
+        "data": {
+            "models": [
+                {"id": "auto", "name": "Auto", "supportsToolCall": True,
+                 "supportsImages": True, "supportsReasoning": True,
+                 "maxInputTokens": 256000, "maxOutputTokens": 32000},
+                {"id": "hy4flash", "name": "Hy4 flash", "supportsToolCall": True,
+                 "supportsImages": True, "supportsReasoning": True, "credits": "x0.03",
+                 "maxInputTokens": 960000, "maxOutputTokens": 64000},
+                {"id": "hy4flash-free", "name": "Hy4 flash", "supportsToolCall": True,
+                 "supportsImages": True, "supportsReasoning": True, "credits": "x0.00",
+                 "maxInputTokens": 960000, "maxOutputTokens": 64000},
+                {"id": "legacy-model", "name": "Legacy", "supportsToolCall": True},
+                {"id": "default-1.2", "name": "Claude-4.0-Sonnet", "supportsToolCall": True},
+                {"id": "default", "name": "Default", "supportsToolCall": True},
+                {"id": "deepseek-v3-2-volc", "name": "DeepSeek-V3.2", "supportsToolCall": True},
+                {"id": "hunyuan-image-alpha", "name": "Hunyuan Image Alpha", "tags": ["text-to-image"]},
+                {"id": "kling-video-v3", "name": "Kling-Video-V3", "tags": ["text-to-video"]},
+                {"id": "no-tools", "name": "No Tools", "supportsToolCall": False},
+            ],
+            "agents": [
+                {"name": "Explore", "models": ["lite"]},
+                {"name": "cli", "models": ["auto", "hy4flash-free", "hy4flash", "legacy-model",
+                                           "hunyuan-image-alpha", "ghost"]},
+            ],
+        },
+    }
+
+    def test_normalize_prefers_cli_agent_list(self):
+        out = models._normalize_account_catalogue(self.PAYLOAD)
+        self.assertEqual([m["id"] for m in out], ["auto", "hy4flash-free", "hy4flash", "legacy-model"])
+        hy = [m for m in out if m["id"] == "hy4flash"][0]
+        self.assertEqual(hy["real_model"], "hy4flash")
+        self.assertEqual(hy["name"], "Hy4 flash")
+        self.assertEqual(hy["context_window"], 960000)
+        self.assertEqual(hy["max_output"], 64000)
+        self.assertEqual(hy["capabilities"], ["tools", "chat", "vision", "reasoning"])
+
+    def test_normalize_without_cli_agent_lists_chat_models_only(self):
+        payload = {"data": {"models": self.PAYLOAD["data"]["models"], "agents": []}}
+        ids = [m["id"] for m in models._normalize_account_catalogue(payload)]
+        self.assertEqual(ids, ["auto", "hy4flash", "hy4flash-free", "legacy-model"])
+        for bad in ("default", "default-1.2", "deepseek-v3-2-volc",
+                    "hunyuan-image-alpha", "kling-video-v3", "no-tools"):
+            self.assertNotIn(bad, ids)
+
+    def test_normalize_bad_payload(self):
+        self.assertEqual(models._normalize_account_catalogue({}), [])
+        self.assertEqual(models._normalize_account_catalogue({"data": {"models": "x"}}), [])
+
+    def test_catalogue_cache_and_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            cache = Path(td) / "account-models.json"
+            calls = []
+
+            def fetcher(key):
+                calls.append(key)
+                return models._normalize_account_catalogue(self.PAYLOAD)
+
+            with mock.patch.object(models, "ACCOUNT_MODELS_FILE", cache), \
+                 mock.patch.object(models, "ACCOUNT_MODELS_TTL_S", 100.0), \
+                 mock.patch.object(models, "_product_json_models", lambda: []):
+                cat = models.upstream_catalogue(api_key="k1", fetcher=fetcher, now=1000.0)
+                self.assertEqual(cat["source"], "account")
+                self.assertEqual(len(cat["models"]), 4)
+                self.assertTrue(cache.exists())
+                self.assertEqual(calls, ["k1"])
+                # Fresh cache answers without calling upstream.
+                cat2 = models.upstream_catalogue(api_key="k1", fetcher=lambda k: 1 / 0, now=1050.0)
+                self.assertEqual(cat2["source"], "account-cache")
+                self.assertEqual(len(cat2["models"]), 4)
+                # refresh=1 bypasses the fresh cache.
+                cat3 = models.upstream_catalogue(api_key="k1", refresh=True, fetcher=fetcher, now=1060.0)
+                self.assertEqual(cat3["source"], "account")
+                self.assertEqual(len(calls), 2)
+                # Stale cache + failed live call keeps the cache and reports the error.
+                cat4 = models.upstream_catalogue(api_key="k1", fetcher=lambda k: 1 / 0, now=2000.0)
+                self.assertEqual(cat4["source"], "account-cache")
+                self.assertEqual(len(cat4["models"]), 4)
+                self.assertTrue(cat4["error"])
+                # A different key never reuses another account's cache.
+                cat5 = models.upstream_catalogue(api_key="k2", fetcher=lambda k: 1 / 0, now=2000.0)
+                self.assertEqual(cat5["source"], "none")
+                self.assertEqual(cat5["models"], [])
+
+    def test_product_json_fallback_drops_legacy_and_claude_aliases(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "product.json"
+            fake.write_text(json.dumps({"models": [
+                {"id": "default", "name": "Default", "supportsToolCall": True, "maxInputTokens": 200000},
+                {"id": "default-1.1", "name": "Claude-3.7-Sonnet", "supportsToolCall": True},
+                {"id": "default-1.2", "name": "Claude-4.0-Sonnet", "supportsToolCall": True},
+                {"id": "deepseek-v3-1-lkeap", "name": "DeepSeek-V3-1", "supportsToolCall": True},
+                {"id": "deepseek-v3-2-volc", "name": "DeepSeek-V3.2", "supportsToolCall": True},
+                {"id": "kimi-k2-instruct-taiji", "name": "Kimi-K2", "supportsToolCall": True},
+                {"id": "completion-gf", "name": "completion-gf", "supportsToolCall": True},
+                {"id": "glm-5.3", "name": "GLM-5.3", "supportsToolCall": True,
+                 "supportsImages": True, "maxInputTokens": 1000000},
+                {"id": "hy4-preview", "name": "Hy4 preview", "supportsToolCall": True,
+                 "supportsImages": True, "maxInputTokens": 1000000},
+                {"id": "kling-v3-t2v", "name": "Kling-V3-T2V"},
+            ]}), encoding="utf-8")
+            old = os.environ.get("WORKBUDDY_PRODUCT_JSON")
+            os.environ["WORKBUDDY_PRODUCT_JSON"] = str(fake)
+            try:
+                with mock.patch.object(models, "ACCOUNT_MODELS_FILE", Path(td) / "cache.json"):
+                    cat = models.upstream_catalogue(api_key="", fetcher=lambda k: [], now=1.0)
+                self.assertEqual(cat["source"], "product.json")
+                self.assertEqual([m["id"] for m in cat["models"]], ["glm-5.3", "hy4-preview"])
+            finally:
+                if old is None:
+                    os.environ.pop("WORKBUDDY_PRODUCT_JSON", None)
+                else:
+                    os.environ["WORKBUDDY_PRODUCT_JSON"] = old
+
+
+class TestConversationAffinity(unittest.TestCase):
+    def test_conversation_id_stable_and_safe(self):
+        a = upstream.conversation_id("sess-A")
+        self.assertEqual(a, upstream.conversation_id("sess-A"))
+        self.assertNotEqual(a, upstream.conversation_id("sess-B"))
+        self.assertRegex(a, r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+    def test_open_stream_sends_conversation_headers(self):
+        from backend import stats, translate
+        captured = {}
+
+        class FakeHeaders:
+            def get_all(self, name, default=None):
+                return []
+
+        class FakeResp:
+            status = 200
+            headers = FakeHeaders()
+
+            def getheader(self, name, default=""):
+                return "text/event-stream"
+
+            def readline(self):
+                if not getattr(self, "_done", False):
+                    self._done = True
+                    return b"data: [DONE]\n"
+                return b""
+
+            def close(self):
+                pass
+
+        class FakeConn:
+            def __init__(self, *a, **kw):
+                pass
+
+            def request(self, method, path, body=None, headers=None):
+                captured.update(headers or {})
+
+            def getresponse(self):
+                return FakeResp()
+
+            def close(self):
+                pass
+
+        with mock.patch.object(upstream.http.client, "HTTPSConnection", FakeConn), \
+             mock.patch.object(upstream, "load_api_key", lambda: ("test-key", "test")):
+            stream = upstream.open_stream(
+                {"model": "hy4flash-free", "stream": True}, timeout=5,
+                session_key="sess-A")
+            self.assertEqual(list(stream), [])
+        cid = upstream.conversation_id("sess-A")
+        self.assertEqual(captured.get("X-Conversation-ID"), cid)
+        self.assertEqual(captured.get("X-Session-ID"), cid)
+        self.assertEqual(captured.get("Authorization"), "Bearer test-key")
+
+    def test_billing_and_real_hit_rate_extracted(self):
+        from backend import stats, translate
+        raw = {"prompt_tokens": 1000, "prompt_cache_hit_tokens": 990,
+               "prompt_cache_miss_tokens": 10, "prompt_cache_write_tokens": 0,
+               "original_credit": 0.02, "credit": 0}
+        bill = translate.billing_from_upstream(raw)
+        self.assertEqual(bill["original_credit"], 0.02)
+        self.assertEqual(bill["cache_miss_tokens"], 10)
+        rec = stats.RequestRecord("r2", "2026-12-23T00:00:00", "hy4flash-free",
+                                  "hy4-flash-free", "high", "ok", 100)
+        usage, _, _ = translate.usage_from_upstream(raw)
+        stats.apply_upstream(rec, {"usage": usage, "billing": bill})
+        with tempfile.TemporaryDirectory() as td:
+            st = stats.Stats(Path(td) / "stats.json")
+            st.add(rec)
+            s = st.summary()
+            self.assertEqual(s["total_original_credit"], 0.02)
+            self.assertEqual(s["by_model"][0]["original_credit"], 0.02)
+            self.assertEqual(s["by_model"][0]["cache_miss"], 10)
+            self.assertEqual(s["recent"][0]["cache_hit_rate_pct"], 99.0)
+
+    def test_free_quota_state_extracted_and_applied(self):
+        from backend import stats, translate
+        raw = {"prompt_tokens": 100, "prompt_cache_hit_tokens": 90,
+               "quota": {"model": "hy4flash-free", "percent": 17,
+                         "reset_at": "1798079084", "shared_models": ["hy4flashctrl"]}}
+        q = translate.quota_from_upstream(raw)
+        self.assertEqual(q["percent"], 17)
+        self.assertEqual(translate.quota_from_upstream({}), None)
+        rec = stats.RequestRecord("r", "2026-12-23T00:00:00", "hy4flash-free",
+                                  "hy4-flash-free", "high", "ok", 100)
+        usage, _, _ = translate.usage_from_upstream(raw)
+        stats.apply_upstream(rec, {"free_quota": q, "usage": usage})
+        self.assertEqual(rec.free_quota["percent"], 17)
+        self.assertEqual(rec.usage["cache_read_input_tokens"], 90)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ from typing import Iterable, Iterator, Optional
 
 from .protocol import SSEEncoder, api_error, response_base, response_usage
 from .translate import (
-    _delta_of, custom_tool_input, usage_from_upstream,
+    _delta_of, billing_from_upstream, custom_tool_input, quota_from_upstream, usage_from_upstream,
 )
 from .util import empty_usage
 
@@ -95,6 +95,12 @@ def responses_sse(body: dict, model_out: str, registry: dict,
                 info["usage"] = usage
                 info["credits"] = credit
                 info["credit_status"] = status
+                q = quota_from_upstream(chunk["usage"])
+                if q:
+                    info["free_quota"] = q
+                bill = billing_from_upstream(chunk["usage"])
+                if bill:
+                    info["billing"] = bill
             delta, finish = _delta_of(chunk)
             if finish:
                 info["finish_reason"] = str(finish)
@@ -360,6 +366,12 @@ def chat_sse(body: dict, model_out: str, chunks: Iterable[dict], info: dict,
                 info["usage"] = usage
                 info["credits"] = credit
                 info["credit_status"] = status
+                q = quota_from_upstream(chunk["usage"])
+                if q:
+                    info["free_quota"] = q
+                bill = billing_from_upstream(chunk["usage"])
+                if bill:
+                    info["billing"] = bill
             delta, finish = _delta_of(chunk)
             if finish:
                 info["finish_reason"] = str(finish)
