@@ -218,8 +218,8 @@ function renderAccountStats(d) {
     : ('最新一笔 ' + (d.last_ts ? fmtClock(d.last_ts) : '—'));
   const mainClient = (d.by_client && d.by_client[0]) ? d.by_client[0].client : '—';
   $('astatsbox').innerHTML =
-      tile('请求总数', fmtInt(d.total_requests), '账户记录 ' + fmtInt(d.total_requests) + ' 条')
-    + tile('Credits', fmtQ(d.total_credits), '平均 ' + fmtQ(d.avg_credit) + ' / 次')
+      tile('请求总数', fmtInt(d.total_requests))
+    + tile('Credits', fmtQ(d.total_credits))
     + tile('单次峰值', d.max_credit ? fmtQ(d.max_credit) : '—', d.max_credit_model || '—')
     + tile('单次均值', fmtQ(d.avg_credit), 'Credits / 次')
     + tile('活跃模型', fmtInt(d.model_count), '主要客户端 ' + mainClient)
@@ -235,8 +235,8 @@ function renderAccountStats(d) {
       + '<td class="num">' + esc(fmtFull(m.last_ts)) + '</td>'
       + '</tr>').join('')
     : '<tr><td colspan="6" class="empty">该时间范围内没有账户记录</td></tr>';
-  $('astatsmeta').textContent = '账户数据 · 同步于 ' + fmtClock(d.synced_at)
-    + (d.truncated ? ' · 明细展示最近 ' + fmtInt((d.recent || []).length) + ' 条' : '');
+  $('astatsmeta').textContent = d.truncated
+    ? '明细仅展示最近 ' + fmtInt((d.recent || []).length) + ' 条' : '';
   renderAccountLogs();
 }
 
@@ -254,11 +254,10 @@ function renderStats(d) {
   const acc = d && d.account;
   if (acc) renderAccountStats(acc); else renderAccountPlaceholder();
   const agg = d.aggregate_usage || {};
-  const recent = d.recent || [];
   const totalTok = (agg.input_tokens || 0) + (agg.output_tokens || 0);
   $('statsbox').innerHTML =
       tile('请求总数', fmtInt(d.total_requests), '失败 ' + fmtInt(d.failed_requests))
-    + tile('成功率', (d.success_rate_pct || 0).toFixed(1) + '%', '窗口 ' + recent.length + ' 条')
+    + tile('成功率', (d.success_rate_pct || 0).toFixed(1) + '%')
     + tile('Token 总量', fmtTok(totalTok), '入 ' + fmtTok(agg.input_tokens) + ' · 出 ' + fmtTok(agg.output_tokens))
     + tile('缓存命中率', (d.cache_hit_rate_pct || 0).toFixed(1) + '%', '缓存读 ' + fmtTok(agg.cache_read_input_tokens))
     + tile('Credits', fmtCred(d.total_credits), '原价 ' + fmtCred(d.total_original_credit)
@@ -279,7 +278,7 @@ function renderStats(d) {
       + '<td class="num">' + fmtMs(m.avg_latency_ms) + '</td>'
       + '</tr>').join('')
     : '<tr><td colspan="10" class="empty">暂无数据</td></tr>';
-  $('statsmeta').textContent = '本地记录 · 更新 ' + fmtClock(new Date().toISOString());
+  $('statsmeta').textContent = '';
   if (QUOTA) renderQuotaTiles(QUOTA);
 }
 
@@ -492,10 +491,7 @@ function renderAccountLogs() {
     if (open) html += '<tr class="log-detail"><td colspan="' + span + '">' + accDetailHtml(r) + '</td></tr>';
     return html;
   }).join('') : '<tr><td colspan="' + span + '" class="empty">无匹配记录</td></tr>';
-  const total = acc.recent_total != null ? acc.recent_total : list.length;
-  $('alognote').textContent = '共 ' + fmtInt(total) + ' 条账户记录'
-    + (acc.truncated ? '（明细展示最近 ' + fmtInt(list.length) + ' 条，可搜索）' : '')
-    + ' · 点击记录查看详情';
+  $('alognote').textContent = '点击记录查看详情';
   $('alogpage').textContent = ALOG_PAGE + ' / ' + pages;
   $('alogprev').disabled = ALOG_PAGE <= 1;
   $('alognext').disabled = ALOG_PAGE >= pages;
@@ -557,7 +553,7 @@ function renderLogs() {
     if (open) html += '<tr class="log-detail"><td colspan="' + span + '">' + detailHtml(r) + '</td></tr>';
     return html;
   }).join('') : '<tr><td colspan="' + span + '" class="empty">无匹配记录</td></tr>';
-  $('lognote').textContent = '共 ' + filtered.length + ' 条 · 点击记录查看详情';
+  $('lognote').textContent = '点击记录查看详情';
   $('logpage').textContent = LOG_PAGE + ' / ' + pages;
   $('logprev').disabled = LOG_PAGE <= 1;
   $('lognext').disabled = LOG_PAGE >= pages;
@@ -715,7 +711,8 @@ function qNiceTicks(min, max, count) {
   }
   return { min: lo, max: hi, ticks, step };
 }
-// Balance axis: origin is always 0 and the top tick is the historical max.
+// Balance axis: origin is always 0, top tick is the range maximum rounded up
+// to a readable step (the caller passes the max of the selected time range).
 function qBalanceTicks(max) {
   if (!(max > 0)) max = 1;
   const raw = max / 4;
@@ -723,10 +720,13 @@ function qBalanceTicks(max) {
   const f = raw / p;
   const nf = f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10;
   const step = nf * p;
+  const top = Math.ceil(max / step - 1e-9) * step;
   const ticks = [];
-  for (let v = 0; v < max - step * 0.35; v += step) ticks.push(Math.round(v / step) * step);
-  ticks.push(max);
-  if (ticks.length >= 3 && max - ticks[ticks.length - 2] < step * 0.35) ticks.splice(ticks.length - 2, 1);
+  for (let k = 0; k <= 40; k++) {
+    const v = k * step;
+    if (v > top + step * 1e-6) break;
+    ticks.push(Math.round(v / step) * step);
+  }
   return { ticks, step };
 }
 function qAxisNum(v, step) {
@@ -772,9 +772,11 @@ function comboBalanceTile(d) {
     mainSub = '额度不限';
   } else if (hasData) {
     mainVal = fmtQ(d.remaining);
-    mainSub = d.used_pct != null
-      ? '已用 ' + d.used_pct.toFixed(1) + '%'
-      : '额度 ' + fmtQ(d.limit, 0);
+    mainSub = '';
+  } else if (d.error_kind === 'no_key') {
+    mainSub = '未配置 API Key';
+  } else if (d.error) {
+    mainSub = '余额接口异常';
   }
   const fq = (LAST_STATS && LAST_STATS.free_quota) || (QUOTA && QUOTA.free_quota) || {};
   const fqm = (LAST_STATS && LAST_STATS.free_quota_meta) || (QUOTA && QUOTA.free_quota_meta) || {};
@@ -789,12 +791,11 @@ function comboBalanceTile(d) {
     const reset = fq.reset_at ? (Number.isFinite(Number(fq.reset_at)) ? hhmm(fq.reset_at) : String(fq.reset_at)) : '';
     freeVal = left.toFixed(0) + '%';
     freeSub = '已用 ' + used.toFixed(0) + '%' + (reset ? ' · 重置 ' + reset : '');
-    if (fqm.sampled_at) freeSub += ' · 更新 ' + hhmm(fqm.sampled_at);
   } else if (fqm.error) {
     freeSub = '同步失败，重试中';
   }
   const half = (label, val, sub) => '<div class="combo-half"><span>' + esc(label)
-    + '</span><b>' + esc(val) + '</b><small>' + esc(sub) + '</small></div>';
+    + '</span><b>' + esc(val) + '</b>' + (sub ? '<small>' + esc(sub) + '</small>' : '') + '</div>';
   return '<div class="tile combo-tile">'
     + half(mainLabel, mainVal, mainSub)
     + half('Hy4 免费额度', freeVal, freeSub)
@@ -808,7 +809,6 @@ function renderQuotaTiles(d) {
   const cs = String(cyc.start || '').slice(0, 10);
   const ce = String(cyc.end || '').slice(0, 10);
   let sub2 = cs && ce ? cs.slice(5) + ' → ' + ce.slice(5) : '等待周期信息';
-  if (d.cycle_pace_per_hour != null) sub2 += ' · 周期均值 ' + fmtQ(d.cycle_pace_per_hour, 1) + ' / 时';
   tiles.push(tile('本周期已用', hasData ? fmtQ(d.used) : '—', sub2));
 
   const b = d.burn || {};
@@ -817,23 +817,14 @@ function renderQuotaTiles(d) {
   const pickKey = ['1h', '15m', '6h', '24h'].find((k) => fullWin(k) && positive(k))
     || ['1h', '15m', '6h', '24h'].find((k) => positive(k)) || null;
   const pick = pickKey ? b[pickKey] : null;
-  const parts = [];
-  if (pick && !fullWin(pickKey)) parts.push('仅覆盖 ' + Math.round(pick.span_s) + 's，窗口累积中');
-  for (const k of ['15m', '1h', '6h', '24h']) {
-    if (k === pickKey || !fullWin(k) || !b[k]) continue;
-    if (k === '24h' && pickKey) continue;
-    parts.push('近 ' + Q_BURN_LABEL[k] + ' ' + fmtQ(b[k].per_hour, 1));
-  }
-  let speedVal = '—', speedSub = '';
+  let speedVal = '—', speedSub = '数据不足';
   if (pick) {
     speedVal = fmtQ(pick.per_hour, 1) + ' / 时';
-    speedSub = parts.join(' · ') || '按近 ' + Q_BURN_LABEL[pickKey] + '扣减记录';
+    speedSub = fullWin(pickKey)
+      ? '近 ' + Q_BURN_LABEL[pickKey]
+      : '仅覆盖 ' + Math.round(pick.span_s) + 's，窗口累积中';
   } else if (b['1h'] && b['1h'].per_hour === 0) {
     speedSub = '近 1 小时无消耗';
-  } else if (d.cycle_pace_per_hour != null) {
-    speedSub = '周期均值 ' + fmtQ(d.cycle_pace_per_hour, 1) + ' / 时';
-  } else {
-    speedSub = '数据不足';
   }
   tiles.push(tile('消耗速度', speedVal, speedSub));
 
@@ -862,30 +853,23 @@ function renderQuota() {
 
   const notes = [];
   if (h.mode === 'admin') {
-    notes.push('后台历史 ' + h.row_count + ' 笔（' + fmtFull(h.earliest) + ' → ' + fmtFull(h.latest) + '）');
-    if (sy.synced_at) notes.push('同步于 ' + fmtClock(sy.synced_at));
     if (sy.error) notes.push('同步失败：' + sy.error);
-    notes.push('余额按实时采样直接绘制（额度 − 已用，充值/额度调整按实际采样时刻上跳）');
+    if (h.backfill) notes.push('虚线：采样前按请求明细回推');
   } else {
-    notes.push('仅本机采样（' + (d.series_start ? fmtFull(d.series_start) + ' 起' : '等待首次采样') + '）');
+    notes.push('仅本机采样' + (d.series_start ? '（' + fmtFull(d.series_start) + ' 起）' : ''));
     const lg = sy.login || {};
     if (lg.state === 'waiting') notes.push('等待浏览器窗口登录 workbuddy.cn…');
     else if (sy.error) notes.push('后台历史不可用：' + sy.error);
     else if (!sy.has_auth) notes.push(QUOTA_AUTO_TRIED
       ? '未连接后台历史，点「后台登录态 · 自动」检测本地登录态'
       : '正在自动检测本地登录态…');
-    notes.push('扣减粒度 ≤ ' + (d.fast_interval_s || 1) + 's（请求中）/ ' + (d.poll_interval_s || 5) + 's（空闲）');
   }
   const topups = h.topups || [];
   if (topups.length) {
     const tp = topups[topups.length - 1];
-    notes.push('额度调整 +' + fmtQ(tp.d, 0) + ' · ' + qFmtFull(tp.t));
-  }
-  if (h.balance_start && Number(h.balance_start ? Date.parse(h.balance_start) / 1000 : 0) > Number(h.x0 || 0) + 1) {
-    notes.push('余额采样自 ' + fmtFull(h.balance_start));
+    notes.push('额度调整 +' + fmtQ(tp.d, 0) + '（' + qFmtMDHM(tp.t) + '）');
   }
   if (h.truncated) notes.push('数据点过多已抽稀');
-  notes.push('自动刷新 5s');
   if (d.error_kind === 'no_key') notes.push('请先在下方「凭证」卡片保存 WorkBuddy API Key');
   else if (d.error) notes.push('余额接口错误：' + d.error);
   $('qnote').textContent = notes.join(' · ');
@@ -917,7 +901,8 @@ function drawQuotaChart(d) {
   if (view === 'balance') {
     limitedPlot = h.balance_available !== false && d.unlimited !== true;
     const baseV = Number(h.base && h.base.b);
-    pts.push({ t: x0, v: isFinite(baseV) ? baseV : 0, k: 'base' });
+    const baseT = Math.max(x0, Number(h.base && h.base.t) || x0);
+    pts.push({ t: baseT, v: isFinite(baseV) ? baseV : 0, k: 'base' });
     for (const p of (h.points || [])) {
       if (p.b == null || !isFinite(p.b) || p.t <= x0) continue;
       pts.push({ t: p.t, v: p.b, k: p.k, c: p.c, m: p.m, d: p.d, lim: p.lim });
@@ -925,11 +910,11 @@ function drawQuotaChart(d) {
     let maxV = 0;
     for (const p of pts) if (p.v > maxV) maxV = p.v;
     if (limitedPlot) {
-      yMax = Math.max(Number(h.y_max) || 0, maxV);
-      if (!(yMax > 0)) yMax = Math.max(1, Number(d.limit) || 1);
+      // Top of the axis follows the peak inside the selected range only.
+      yMax = maxV > 0 ? maxV : Math.max(1, Number(d.limit) || 1);
       tickInfo = qBalanceTicks(yMax);
       yMax = tickInfo.ticks[tickInfo.ticks.length - 1];
-      title = '余额 (credits) · 当前额度 ' + fmtQ(h.allowance != null ? h.allowance : d.limit, 0);
+      title = '余额 (credits)';
     } else {
       title = '累计已用 (credits' + (d.unlimited ? ' · 额度不限' : '') + ')';
       if (!(maxV > 0) && !pts.some((p) => p.k !== 'base')) { fail('该时间范围内没有消耗记录'); return; }
@@ -1018,26 +1003,41 @@ function drawQuotaChart(d) {
 
   svg += '<g clip-path="url(#qclip)">';
   if (view === 'balance') {
-    let dl = 'M' + sx(pts[0].t).toFixed(1) + ',' + sy(pts[0].v).toFixed(1);
-    let prevV = pts[0].v;
-    for (let i = 1; i < pts.length; i++) {
-      const p = pts[i], x = sx(p.t).toFixed(1);
-      dl += 'L' + x + ',' + sy(prevV).toFixed(1) + 'L' + x + ',' + sy(p.v).toFixed(1);
-      prevV = p.v;
-    }
+    const stepPath = (a, b) => {
+      let d = 'M' + sx(pts[a].t).toFixed(1) + ',' + sy(pts[a].v).toFixed(1);
+      let pv = pts[a].v;
+      for (let i = a + 1; i <= b; i++) {
+        const p = pts[i], x = sx(p.t).toFixed(1);
+        d += 'L' + x + ',' + sy(pv).toFixed(1) + 'L' + x + ',' + sy(p.v).toFixed(1);
+        pv = p.v;
+      }
+      return d;
+    };
+    const lastV = pts[pts.length - 1].v;
     const xr = sx(x1).toFixed(1);
-    dl += 'L' + xr + ',' + sy(prevV).toFixed(1);
-    const area = dl + 'L' + xr + ',' + bottom.toFixed(1) + 'L' + sx(x0).toFixed(1) + ',' + bottom.toFixed(1) + 'Z';
+    const full = stepPath(0, pts.length - 1) + 'L' + xr + ',' + sy(lastV).toFixed(1);
+    const xl = sx(pts[0].t).toFixed(1);
+    const area = full + 'L' + xr + ',' + bottom.toFixed(1) + 'L' + xl + ',' + bottom.toFixed(1) + 'Z';
     svg += '<path d="' + area + '" fill="url(#qgrad)"/>';
-    svg += '<path d="' + dl + '" fill="none" stroke="var(--acc)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+    // Points before real-time sampling began are reconstructed from the
+    // per-request ledger (k === 'hist'): draw that prefix dashed.
+    let histCut = -1;
+    for (let i = 0; i < pts.length; i++) if (pts[i].k === 'hist') histCut = i;
+    const solidFrom = histCut >= 0 && histCut < pts.length - 1 ? histCut : 0;
+    if (solidFrom > 0) {
+      svg += '<path d="' + stepPath(0, solidFrom) + '" fill="none" stroke="var(--acc)" stroke-width="2"'
+        + ' stroke-dasharray="5 4" opacity="0.65" stroke-linejoin="round"/>';
+    }
+    const solid = (solidFrom > 0 ? stepPath(solidFrom, pts.length - 1) + 'L' + xr + ',' + sy(lastV).toFixed(1) : full);
+    svg += '<path d="' + solid + '" fill="none" stroke="var(--acc)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
     for (const p of pts) {
       if (p.k === 'topup') {
         svg += '<circle cx="' + sx(p.t).toFixed(1) + '" cy="' + sy(p.v).toFixed(1)
           + '" r="4" fill="var(--warn)" stroke="var(--bg)" stroke-width="1.5"/>';
       }
     }
-    svg += '<circle cx="' + xr + '" cy="' + sy(prevV).toFixed(1) + '" r="7" fill="var(--acc)" opacity="0.18"/>';
-    svg += '<circle cx="' + xr + '" cy="' + sy(prevV).toFixed(1) + '" r="3.5" fill="var(--acc)"/>';
+    svg += '<circle cx="' + xr + '" cy="' + sy(lastV).toFixed(1) + '" r="7" fill="var(--acc)" opacity="0.18"/>';
+    svg += '<circle cx="' + xr + '" cy="' + sy(lastV).toFixed(1) + '" r="3.5" fill="var(--acc)"/>';
   } else if (view === 'delta') {
     for (const b of bins) {
       const y = sy(b.v), hgt = Math.max(1, bottom - y);
@@ -1062,7 +1062,8 @@ function drawQuotaChart(d) {
     + '<circle class="qh-dot" r="4" fill="var(--fg)" stroke="var(--bg)" stroke-width="2"/></g>';
   svg += '</svg>';
   box.innerHTML = svg;
-  QUOTA_CHART = { view, W, H, m, pw, ph, x0, x1, yMin, yMax, sx, sy, pts, bins, ratePts, rateW, span, limitedPlot };
+  QUOTA_CHART = { view, W, H, m, pw, ph, x0, x1, yMin, yMax, sx, sy, pts, bins, ratePts, rateW, span, limitedPlot,
+    limit: Number(h.allowance != null ? h.allowance : d.limit) || 0 };
 }
 
 function initQuotaChartHover() {
@@ -1086,13 +1087,14 @@ function initQuotaChartHover() {
     let cx = px, cy = null;
     if (g.view === 'balance') {
       if (!g.pts.length) { hide(); return; }
+      if (t < g.pts[0].t) { hide(); return; }
       let p = g.pts[0];
       for (const q of g.pts) { if (q.t <= t + 1e-9) p = q; else break; }
       cy = g.sy(p.v);
       rows.push('<div><b>' + qFmtFull(t) + '</b></div>');
       if (g.limitedPlot) {
         rows.push('<div><span class="m">余额 </span><b>' + fmtQ(p.v) + '</b>'
-          + '<span class="m"> / ' + fmtQ(g.yMax, 2) + '</span></div>');
+          + '<span class="m"> / ' + fmtQ(g.limit > 0 ? g.limit : g.yMax, 2) + '</span></div>');
       } else {
         rows.push('<div><span class="m">累计已用 </span><b>' + fmtQ(p.v) + '</b></div>');
       }
@@ -1104,6 +1106,8 @@ function initQuotaChartHover() {
       } else if (p.k === 'topup') {
         rows.push('<div><span class="m">额度调整 </span><b>+' + fmtQ(p.d, 2) + '</b>'
           + (p.lim != null ? '<span class="m"> → 额度 ' + fmtQ(p.lim, 0) + '</span>' : '') + '</div>');
+      } else if (p.k === 'hist') {
+        rows.push('<div class="m">按后台请求明细回推（非实时采样）</div>');
       } else if (p.k === 'live') {
         rows.push('<div class="m">实时余额（' + (d.updated_at ? fmtClock(d.updated_at) : '—') + ' 采样）</div>');
       } else if (p.k === 'base') {

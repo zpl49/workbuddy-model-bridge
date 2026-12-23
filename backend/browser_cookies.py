@@ -29,7 +29,9 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -787,12 +789,200 @@ def sniff(host: str = HOST) -> tuple[list[tuple[str, str, str, Optional[str]]], 
         except Exception:
             pass
     for store in stores:
+        if store.source == "browser-login":
+            header = cdp_profile_cookie(login_profile_dir(), host)
+            if header:
+                entry = {"source": store.source, "label": store.label,
+                         "status": STATUS_OK,
+                         "detail": "已登录 workbuddy.cn（浏览器调试会话）",
+                         "ua": load_profile_ua(login_profile_dir()) or default_user_agent()}
+                candidates.append((store.source, store.label, header, entry["ua"]))
+                diagnostics.append(entry)
+                continue
         entry, header = _probe_store(store, host)
         if header:
             candidates.append((store.source, store.label, header,
                                entry.get("ua")))
         diagnostics.append(entry)
     return candidates, diagnostics
+
+
+
+# ---- DevTools protocol (bridge-owned login window) --------------------------
+# Newer Chromium versions encrypt cookies written by a fresh profile with an
+# at-rest scheme (v11) that cannot be unwrapped from the Cookies database. For
+# the dedicated login window the bridge owns the browser process, so the session
+# cookies are read straight from Chrome over the DevTools protocol instead of
+# decrypting its database. This works regardless of the local encryption scheme.
+
+def _devtools_endpoint(profile: Path) -> Optional[tuple[int, str]]:
+    try:
+        lines = (profile / "DevToolsActivePort").read_text(
+            encoding="utf-8", errors="replace").splitlines()
+        if not lines or not lines[0].strip().isdigit():
+            return None
+        path = lines[1].strip() if len(lines) > 1 else ""
+        return int(lines[0].strip()), path
+    except OSError:
+        return None
+
+
+class _WS:
+    """Minimal RFC 6455 text client (stdlib only)."""
+
+    def __init__(self, port: int, timeout: float = 4.0):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        self.buf = b""
+
+    def handshake(self, path: str) -> None:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = ("GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+               "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+               "Sec-WebSocket-Version: 13\r\n\r\n") % (path, key)
+        self.sock.sendall(req.encode("ascii"))
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise OSError("devtools handshake closed")
+            head += chunk
+            if len(head) > 65536:
+                raise OSError("devtools handshake too large")
+        head, self.buf = head.split(b"\r\n\r\n", 1)
+        status = head.split(b"\r\n", 1)[0]
+        if b" 101 " not in status:
+            raise OSError("devtools handshake rejected: %r" % status[:80])
+
+    def _read(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if not chunk:
+                raise OSError("devtools socket closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def send(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        n = len(payload)
+        hdr = bytearray([0x80 | opcode])
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126)
+            hdr += struct.pack(">H", n)
+        else:
+            hdr.append(0x80 | 127)
+            hdr += struct.pack(">Q", n)
+        hdr += mask
+        self.sock.sendall(bytes(hdr) + bytes(b ^ mask[i & 3] for i, b in enumerate(payload)))
+
+    def send_text(self, text: str) -> None:
+        self.send(0x1, text.encode("utf-8"))
+
+    def recv_message(self) -> str:
+        frags = bytearray()
+        while True:
+            b1, b2 = self._read(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            n = b2 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            mask = self._read(4) if (b2 & 0x80) else None
+            payload = self._read(n) if n else b""
+            if mask:
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+            if opcode == 0x9:  # ping
+                self.send(0xA, payload)
+                continue
+            if opcode == 0x8:
+                raise OSError("devtools socket closed by peer")
+            if opcode in (0x0, 0x1, 0x2):
+                frags += payload
+                if fin:
+                    return frags.decode("utf-8", "replace")
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _cdp_call(port: int, path: str, method: str, params: dict,
+              timeout: float = 4.0) -> dict:
+    ws = _WS(port, timeout=timeout)
+    try:
+        ws.handshake(path or "/devtools/browser")
+        ws.send_text(json.dumps({"id": 1, "method": method, "params": params}))
+        deadline = _time_now() + timeout
+        while _time_now() < deadline:
+            msg = json.loads(ws.recv_message())
+            if isinstance(msg, dict) and msg.get("id") == 1:
+                if "error" in msg:
+                    raise OSError("devtools error: %s" % msg["error"])
+                return msg.get("result") or {}
+        raise OSError("devtools timeout")
+    finally:
+        ws.close()
+
+
+def _cdp_reachable(profile: Path, timeout: float = 0.6) -> bool:
+    ep = _devtools_endpoint(profile)
+    if ep is None:
+        return False
+    try:
+        _cdp_call(ep[0], ep[1], "Browser.getVersion", {}, timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def header_from_cdp(cookies: list[dict], host: str = HOST) -> Optional[str]:
+    """Build a workbuddy.cn Cookie header from CDP ``Cookie`` objects.
+
+    Prefers the most specific domain (``www.workbuddy.cn`` over
+    ``.workbuddy.cn``), ignores expired entries and requires both
+    ``session`` and ``session_2``.
+    """
+    vals: dict[str, str] = {}
+    now = _time_now()
+    for c in sorted(cookies, key=lambda c: -len(str(c.get("domain") or ""))):
+        if not isinstance(c, dict):
+            continue
+        name = c.get("name")
+        dom = str(c.get("domain") or "").lstrip(".").lower()
+        val = c.get("value")
+        if name not in COOKIE_NAMES or not isinstance(val, str) or not val:
+            continue
+        if dom != "workbuddy.cn" and not dom.endswith(".workbuddy.cn"):
+            continue
+        exp = c.get("expires")
+        if isinstance(exp, (int, float)) and exp > 0 and exp < now:
+            continue
+        vals.setdefault(name, val)
+    return _header(vals)
+
+
+def cdp_profile_cookie(profile: Optional[Path] = None,
+                       host: str = HOST, timeout: float = 4.0) -> Optional[str]:
+    """Read workbuddy.cn session cookies from a Chromium profile via DevTools."""
+    prof = Path(profile) if profile is not None else login_profile_dir()
+    ep = _devtools_endpoint(prof)
+    if ep is None:
+        return None
+    try:
+        result = _cdp_call(ep[0], ep[1], "Storage.getCookies", {}, timeout=timeout)
+    except Exception:
+        return None
+    cookies = result.get("cookies") if isinstance(result, dict) else None
+    if not isinstance(cookies, list):
+        return None
+    return header_from_cdp(cookies, host)
 
 
 def _probe_store(store: Store, host: str) -> tuple[dict, Optional[str]]:
@@ -815,7 +1005,13 @@ def _probe_store(store: Store, host: str) -> tuple[dict, Optional[str]]:
         entry["detail"] = str(exc)
     except Exception as exc:
         entry["status"] = STATUS_ERROR
-        entry["detail"] = str(exc)[:120]
+        raw = str(exc)[:120]
+        if "cookie decrypt failed" in raw and store.source == "browser-login":
+            entry["detail"] = "登录窗口未打开（重新打开登录窗口即可自动识别登录态）"
+        elif "cookie decrypt failed" in raw:
+            entry["detail"] = "Cookie 解密失败（新版浏览器加密格式）；可在登录窗口完成一次登录"
+        else:
+            entry["detail"] = raw
     return entry, None
 
 
@@ -828,7 +1024,19 @@ def login_profile_store() -> Optional[Store]:
 
 
 def sniff_login_profile(host: str = HOST) -> tuple[Optional[str], dict]:
-    """Read the dedicated login-window profile only."""
+    """Read the dedicated login-window profile only.
+
+    While the login window is open the cookies come from Chrome itself over the
+    DevTools protocol (independent of the at-rest cookie encryption); once the
+    window is gone the profile's cookie DB is tried directly.
+    """
+    lp = login_profile_dir()
+    header = cdp_profile_cookie(lp, host)
+    if header:
+        return header, {"source": "browser-login", "label": "登录窗口",
+                        "status": STATUS_OK,
+                        "detail": "已登录 workbuddy.cn（浏览器调试会话）",
+                        "ua": load_profile_ua(lp) or default_user_agent()}
     store = login_profile_store()
     if store is None:
         return None, {"source": "browser-login", "label": "登录窗口",
@@ -921,7 +1129,16 @@ def launch_login_browser(url: str = DEFAULT_LOGIN_URL,
         major = version.split(".")[0]
     ua = chromium_ua(name, major)
     save_profile_ua(profile, ua)
+    # The login window exposes a loopback DevTools port (written to
+    # DevToolsActivePort in the profile) so the bridge can read the session
+    # cookies from Chrome itself without decrypting the cookie database.
+    if not _cdp_reachable(profile):
+        try:
+            (profile / "DevToolsActivePort").unlink()
+        except OSError:
+            pass
     args = [str(exe), f"--user-data-dir={profile}", f"--user-agent={ua}",
+            "--remote-debugging-port=0",
             "--no-first-run", "--no-default-browser-check",
             "--disable-session-crashed-bubble", "--hide-crash-restore-bubble",
             "--new-window", url]

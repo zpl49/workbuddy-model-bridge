@@ -19,8 +19,13 @@ Balance model: the balance curve is drawn directly from the real-time
 synced ledger samples (`limit - credit` at each observed change, plus the
 live `remaining` tail). Nothing is inferred or recomputed retroactively: a
 top-up or allowance change is a `topup` point at the moment it was sampled
-and earlier points keep the values that were actually observed. Per-request
-history rows only feed the deduction events / rate views and range totals.
+and earlier points keep the values that were actually observed. For the
+part of the current cycle before sampling began, the curve is extended
+backwards from the synced per-request rows (`hist` points) and pinned to
+the first observed sample, so the derived prefix meets the real samples
+exactly; earlier cycles are never reconstructed (allowances unknown).
+Per-request history rows otherwise feed the deduction events / rate views
+and range totals.
 """
 import http.client
 import json
@@ -367,17 +372,57 @@ def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
         events = events + [ev_src[-1]]
 
     balance_available = bool(points)
+    backfill = None
     if balance_available:
         y_max = max(p["b"] for p in points)
         if limit is not None and limit > 0:
             y_max = max(y_max, float(limit))
+        # Real-time sampling starts at the bridge's first poll. For the part of
+        # the current cycle before that, extend the curve backwards from the
+        # synced per-request ledger, pinned to the first observed sample so
+        # the derived prefix meets the real samples without a step. Marked
+        # "hist" (the GUI draws it dashed). Nothing is extended across a cycle
+        # reset and earlier cycles are not reconstructed (allowance unknown).
+        t_first, b_first = points[0]["t"], points[0]["b"]
+        cyc_start = cyc.get("start_ts")
+        if rows and cyc_start is not None and x0 < t_first and cyc_start < t_first:
+            bf_from = max(float(x0), float(cyc_start))
+            before = sorted(
+                (r for r in rows
+                 if bf_from < r["t"] < t_first and float(r.get("c") or 0) > 0),
+                key=lambda r: r["t"])
+            total = sum(float(r["c"]) for r in before)
+            if before and total > 0:
+                by_t: dict[float, float] = {}
+                for r in before:
+                    key = round(float(r["t"]), 3)
+                    by_t[key] = by_t.get(key, 0.0) + float(r["c"])
+                bal = b_first + total
+                hist = [{"t": round(bf_from, 3), "b": round(bal, 4), "k": "hist"}]
+                for tt in sorted(by_t):
+                    bal -= by_t[tt]
+                    hist.append({"t": tt, "b": round(max(bal, 0.0), 4), "k": "hist"})
+                points = hist + points
+                backfill = {
+                    "from": _iso(bf_from),
+                    "to": _iso(t_first),
+                    "rows": len(before),
+                    "credits": round(total, 4),
+                    "start_balance": round(b_first + total, 4),
+                    "anchor": round(b_first, 4),
+                }
         base_b = points[0]["b"]
+        # When sampling started inside the selected range, the line starts at
+        # the first real sample (or the derived prefix) instead of inventing
+        # a flat balance before it.
+        base_t = min(points[0]["t"], x1)
         for p in points:
             if p["t"] <= x0:
                 base_b = p["b"]
+                base_t = x0
         if st.get("remaining") is not None:
             points = points + [{"t": round(now, 3), "b": st["remaining"], "k": "live"}]
-        base = {"t": round(x0, 3), "b": round(base_b, 4), "k": "base"}
+        base = {"t": round(base_t, 3), "b": round(base_b, 4), "k": "base"}
         sliced = [p for p in points if p["t"] > x0 and p["t"] <= x1 + 1e-3]
         out_points, truncated = _thin(sliced, MAX_SNAPSHOT_POINTS)
         if sliced and out_points and out_points[-1] is not sliced[-1]:
@@ -411,6 +456,7 @@ def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
         "y_max": round(y_max, 4) if y_max else None,
         "base": base,
         "points": out_points,
+        "backfill": backfill,
         "events": events,
         "rate_window_s": rate_w,
         "range_credits": range_credits,

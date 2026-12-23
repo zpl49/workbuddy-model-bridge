@@ -811,6 +811,60 @@ class TestQuota(unittest.TestCase):
             self.assertIsNone(q.state["remaining"])
             self.assertIsNone(q.samples[-1]["delta"])
 
+    def test_balance_series_starts_at_first_sample(self):
+        """The balance line must not be extended flat before sampling began."""
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "q.jsonl"
+            t0 = quota_history.parse_cn_time("2026-12-18 00:00:00")
+            clock = {"t": 0.0}
+            resp = {"p": self._payload(10.0)}
+            q = quota.QuotaTracker(path, fetcher=lambda _k: resp["p"],
+                                   now=lambda: t0 + clock["t"])
+            self.assertTrue(q.poll_once())
+            clock["t"] = 600.0
+            resp["p"] = self._payload(12.0)
+            self.assertTrue(q.poll_once())
+
+            h = q.snapshot("24h")["history"]
+            self.assertEqual(h["x0"], t0 + 600 - 86400)
+            self.assertEqual(h["base"]["t"], t0)
+            self.assertEqual(h["base"]["b"], 3990.0)
+            self.assertEqual([p["k"] for p in h["points"]], ["use", "use", "live"])
+            self.assertEqual([p["b"] for p in h["points"]], [3990.0, 3988.0, 3988.0])
+
+            # a shorter range whose start is still after sampling began keeps
+            # the same real base point
+            h1 = q.snapshot("1h")["history"]
+            self.assertEqual(h1["base"]["t"], t0)
+
+    def test_backfill_only_covers_unsampled_part_of_current_cycle(self):
+        with tempfile.TemporaryDirectory() as td:
+            t0 = quota_history.parse_cn_time("2026-12-16 00:00:00")
+            rows = [
+                {"id": "a", "t": t0 + 600, "c": 40.0, "m": "x"},
+                {"id": "b", "t": t0 + 1200, "c": 60.0, "m": "x"},
+                {"id": "prev", "t": t0 - 3600, "c": 500.0, "m": "y"},
+            ]
+            clock = {"t": t0 + 1800}
+            resp = {"p": self._payload(100.0, cycle="2026-12-16 00:00:00")}
+            q = quota.QuotaTracker(Path(td) / "q.jsonl", fetcher=lambda _k: resp["p"],
+                                   now=lambda: clock["t"], history=self._StubHistory(rows))
+            self.assertTrue(q.poll_once())
+            clock["t"] = t0 + 7200
+            resp["p"] = self._payload(120.0, cycle="2026-12-16 00:00:00")
+            self.assertTrue(q.poll_once())
+
+            cyc = q.snapshot("cycle")["history"]
+            self.assertEqual(cyc["backfill"]["credits"], 100.0)
+            self.assertEqual(cyc["base"]["b"], 4000.0)
+            self.assertEqual([p["k"] for p in cyc["points"]], ["hist", "hist", "use", "use", "live"])
+            # rows from an earlier cycle are never used for the backfill
+            self.assertTrue(all(p["t"] > t0 for p in cyc["points"]))
+            # when the range starts after sampling began there is no backfill
+            h1 = q.snapshot("1h")["history"]
+            self.assertIsNone(h1["backfill"])
+            self.assertTrue(all(p["k"] != "hist" for p in h1["points"]))
+
     def test_snapshot_ledger_fallback_and_ranges(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "q.jsonl"
@@ -893,10 +947,16 @@ class TestQuota(unittest.TestCase):
             self.assertEqual(h["x0"], t_now - 86400)
             self.assertEqual(h["x1"], t_now)
             self.assertEqual(h["y_max"], 4000.0)
-            # balance comes straight from the live samples; history rows only feed events
-            self.assertEqual(h["base"]["b"], 3940.0)
-            self.assertEqual([p["k"] for p in h["points"]], ["use", "live"])
-            self.assertEqual([p["b"] for p in h["points"]], [3940.0, 3940.0])
+            # balance is real samples from the first poll; before it, the curve
+            # is extended backwards from the per-request rows, pinned to the
+            # first sample (35 credits -> 3975 at cycle start, 3940 at 12:00)
+            self.assertEqual(h["base"]["b"], 3975.0)
+            self.assertEqual(h["base"]["t"], quota_history.parse_cn_time("2026-12-16 00:00:00"))
+            self.assertEqual([p["k"] for p in h["points"]], ["hist", "hist", "hist", "use", "live"])
+            self.assertEqual([p["b"] for p in h["points"]], [3975.0, 3955.0, 3940.0, 3940.0, 3940.0])
+            bf = h["backfill"]
+            self.assertEqual((bf["rows"], bf["credits"], bf["start_balance"], bf["anchor"]),
+                             (2, 35.0, 3975.0, 3940.0))
             self.assertEqual(h["tail_extra"], 0.0)
             self.assertEqual(h["range_requests"], 2)
             self.assertEqual(h["range_credits"], 35.0)
@@ -913,22 +973,24 @@ class TestQuota(unittest.TestCase):
 
             cyc = q.snapshot("cycle")["history"]
             self.assertEqual(cyc["x0"], quota_history.parse_cn_time("2026-12-16 00:00:00"))
-            self.assertEqual(cyc["base"]["b"], 3940.0)
-            self.assertEqual([p["k"] for p in cyc["points"]], ["use", "live"])
+            self.assertEqual(cyc["base"]["b"], 3975.0)
+            self.assertEqual([p["k"] for p in cyc["points"]], ["hist", "hist", "use", "live"])
+            self.assertEqual([p["b"] for p in cyc["points"]], [3955.0, 3940.0, 3940.0, 3940.0])
             self.assertEqual(cyc["y_max"], 4000.0)
 
             al = q.snapshot("all")["history"]
             self.assertEqual(al["x0"], quota_history.parse_cn_time("2026-11-20 10:00:00"))
-            self.assertEqual(al["base"]["b"], 3940.0)
-            self.assertEqual([p["k"] for p in al["points"]], ["use", "live"])
+            self.assertEqual(al["base"]["b"], 3975.0)  # backfill stops at the cycle start
+            self.assertEqual([p["k"] for p in al["points"]], ["hist", "hist", "hist", "use", "live"])
             self.assertEqual(al["y_max"], 4000.0)
             self.assertEqual(al["points"][-1]["b"], 3940.0)
 
             hr = q.snapshot("1h")["history"]
             self.assertEqual(hr["x0"], t_now - 3600)
-            self.assertEqual(hr["base"]["b"], 3940.0)
-            self.assertEqual([p["k"] for p in hr["points"]], ["use", "live"])
-            self.assertEqual([p["b"] for p in hr["points"]], [3940.0, 3940.0])
+            self.assertEqual(hr["base"]["b"], 3955.0)  # 15 credits spent since 11:00
+            self.assertEqual([p["k"] for p in hr["points"]], ["hist", "use", "live"])
+            self.assertEqual([p["b"] for p in hr["points"]], [3940.0, 3940.0, 3940.0])
+            self.assertEqual(hr["backfill"]["credits"], 15.0)
             self.assertEqual(hr["range_credits"], 15.0)
 
     def test_topup_does_not_rewrite_history(self):
@@ -963,17 +1025,18 @@ class TestQuota(unittest.TestCase):
             self.assertEqual(h["y_max"], 6000.0)
             self.assertEqual(h["topups"], [{"t": round(t1, 3), "d": 2000.0, "limit": 6000.0}])
             kinds = [p["k"] for p in h["points"]]
-            # balance points are the real samples only; history rows never inject points
-            self.assertEqual(kinds, ["use", "topup", "use", "live"])
+            # pre-sampling balance is backfilled from the rows, real samples untouched
+            self.assertEqual(kinds, ["hist", "hist", "hist", "use", "topup", "use", "live"])
             bs = [p["b"] for p in h["points"]]
-            # pre-top-up sample keeps its real 4000-based balance, top-up jumps +2000
-            self.assertEqual(bs, [3850.0, 5850.0, 5830.0, 5830.0])
-            self.assertEqual(h["base"]["b"], 3850.0)
-            top = h["points"][1]
+            # 3850 at 12:00 + 150 spent since cycle start = 4000; the top-up
+            # still jumps +2000 at its real sample time
+            self.assertEqual(bs, [4000.0, 3900.0, 3850.0, 3850.0, 5850.0, 5830.0, 5830.0])
+            self.assertEqual(h["base"]["b"], 4000.0)
+            top = next(p for p in h["points"] if p["k"] == "topup")
             self.assertEqual(top["d"], 2000.0)
             self.assertEqual(top["lim"], 6000.0)
             h24 = q.snapshot("24h")["history"]
-            self.assertEqual(h24["base"]["b"], 3850.0)
+            self.assertEqual(h24["base"]["b"], 4000.0)
             self.assertTrue(all(p["b"] <= 4000.0 for p in h24["points"] if p["t"] < t1))
             self.assertEqual(h24["points"][-1]["b"], 5830.0)
             self.assertEqual(h24["tail_extra"], 0.0)
@@ -1314,7 +1377,9 @@ class TestFrontendAssets(unittest.TestCase):
         self.assertIn("首字", html)
         self.assertIn("setUsageTab", js)
         self.assertIn("renderAccountStats", js)
-        self.assertIn("当前额度", js)
+        self.assertIn("余额 (credits)", js)
+        self.assertNotIn("本周期额度", js)
+        self.assertNotIn("当前额度", js)
         self.assertIn("额度调整", js)
         self.assertIn("topup", js)
         self.assertIn('id="usagetabs"', html)
@@ -1947,6 +2012,60 @@ class TestLocalLoginState(unittest.TestCase):
             self.assertEqual(cands, [])
             self.assertEqual(diags[0]["status"], "no_session")
 
+    def test_cdp_cookie_header_prefers_specific_domain_and_validity(self):
+        from backend import browser_cookies as bc
+        now = time.time()
+        cookies = [
+            {"domain": ".workbuddy.cn", "name": "session", "value": "GENERIC",
+             "expires": now + 3600},
+            {"domain": "www.workbuddy.cn", "name": "session", "value": "HOST",
+             "expires": now + 3600},
+            {"domain": "www.workbuddy.cn", "name": "session_2", "value": "TWO",
+             "expires": now + 3600},
+            {"domain": ".workbuddy.cn", "name": "session_2", "value": "OLD",
+             "expires": 1},
+            {"domain": "evil.com", "name": "session", "value": "X"},
+        ]
+        self.assertEqual(bc.header_from_cdp(cookies), "session=HOST; session_2=TWO")
+        self.assertIsNone(bc.header_from_cdp([cookies[0]]))
+
+    def test_devtools_endpoint_file_is_parsed(self):
+        from backend import browser_cookies as bc
+        with tempfile.TemporaryDirectory() as td:
+            prof = Path(td)
+            self.assertIsNone(bc._devtools_endpoint(prof))
+            (prof / "DevToolsActivePort").write_text("51234\n/devtools/browser/abc\n",
+                                                     encoding="utf-8")
+            self.assertEqual(bc._devtools_endpoint(prof),
+                             (51234, "/devtools/browser/abc"))
+
+    def test_sniff_login_profile_prefers_devtools_session(self):
+        from backend import browser_cookies as bc
+        with mock.patch.object(bc, "login_profile_dir", return_value=Path("/tmp/lp")), \
+                mock.patch.object(bc, "load_profile_ua", return_value="UA-CDP"), \
+                mock.patch.object(bc, "cdp_profile_cookie",
+                                  return_value="session=A; session_2=B"), \
+                mock.patch.object(bc, "login_profile_store") as store:
+            header, entry = bc.sniff_login_profile()
+        self.assertEqual(header, "session=A; session_2=B")
+        self.assertEqual(entry["status"], "ok")
+        self.assertEqual(entry["ua"], "UA-CDP")
+        store.assert_not_called()
+
+    def test_sniff_login_profile_falls_back_to_cookie_db(self):
+        from backend import browser_cookies as bc
+        fake = bc.Store("browser-login", "登录窗口", "chromium",
+                        Path("/tmp/lp/Cookies"), Path("/tmp/lp"))
+        with mock.patch.object(bc, "login_profile_dir", return_value=Path("/tmp/lp")), \
+                mock.patch.object(bc, "cdp_profile_cookie", return_value=None), \
+                mock.patch.object(bc, "login_profile_store", return_value=fake), \
+                mock.patch.object(bc, "_probe_store",
+                                  return_value=({"status": "ok", "ua": "U"},
+                                                "session=A; session_2=B")):
+            header, entry = bc.sniff_login_profile()
+        self.assertEqual(header, "session=A; session_2=B")
+        self.assertEqual(entry["status"], "ok")
+
     def _usage_caller(self, ok_token="GOOD"):
         def caller(cookie, body):
             if ok_token not in cookie:
@@ -2101,6 +2220,7 @@ class TestLocalLoginState(unittest.TestCase):
             ua = info["ua"]
             self.assertTrue(ua.startswith("Mozilla/5.0 ("))
             self.assertIn(f"--user-agent={ua}", seen["args"])
+            self.assertIn("--remote-debugging-port=0", seen["args"])
             self.assertEqual(bc.load_profile_ua(td), ua)
 
     def test_probe_and_save_use_candidate_user_agent(self):
