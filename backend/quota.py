@@ -301,8 +301,26 @@ def _cycle_info(state: dict, tail: Optional[dict]) -> dict:
     }
 
 
+def _topup_events(samples: list[dict]) -> list[dict]:
+    """Allowance changes observed in the ledger (informational note only)."""
+    out: list[dict] = []
+    prev_cycle: Optional[str] = None
+    prev_lim: Optional[float] = None
+    for s in samples:
+        lim = float(s["limit"])
+        cyc_s = s.get("cycle") or ""
+        if prev_cycle is not None and cyc_s == prev_cycle and prev_lim is not None:
+            if prev_lim > 0 and abs(lim - prev_lim) > 1e-9:
+                out.append({"t": round(s["t"], 3), "d": round(lim - prev_lim, 4),
+                            "limit": round(lim, 4)})
+        prev_cycle, prev_lim = cyc_s, lim
+    return out
+
+
 def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
-                 st: dict, cyc: dict, status: dict) -> dict:
+                 st: dict, cyc: dict, status: dict,
+                 live_anchor: Optional[float] = None,
+                 live_ok: bool = False) -> dict:
     """Chart series built directly from the real-time synced ledger.
 
     Balance points are the observed samples as-is (``limit - credit`` at the
@@ -310,8 +328,30 @@ def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
     A top-up/allowance change observed mid-cycle is a ``topup`` point at the
     sample time. Per-request rows (when available) only feed the deduction
     events / rate views and range totals.
+
+    Persisted samples older than ``live_anchor`` belong to a previous process
+    (or another device) and are NOT treated as live observations: the curve is
+    anchored to the first real-time poll of this run, and any prefix before it
+    is reconstructed from per-request rows as ``hist`` (derived, dashed). No
+    stale balance is ever carried forward as a solid line.
     """
     samples = [s for s in samples if _valid_sample(s)]
+    all_samples = samples
+    if live_anchor is not None:
+        live_samples = [s for s in samples if s["t"] >= live_anchor - 0.001]
+        # Real samples observed in this process only. Persisted tail entries
+        # may be days old or from another machine with different usage.
+        samples = live_samples
+        stale_dropped = len(all_samples) > len(live_samples)
+        if (not samples and live_ok and st.get("remaining") is not None
+                and st.get("limit") is not None and st.get("used") is not None):
+            # Live meter confirmed an unchanged balance so no sample was
+            # appended; anchor the curve directly to the real-time reading.
+            samples = [{"t": round(now, 3), "limit": float(st["limit"]),
+                        "credit": float(st["used"]),
+                        "cycle": cyc.get("current") or "", "delta": None}]
+    else:
+        stale_dropped = False
     first_t = samples[0]["t"] if samples else None
     domain_first = first_t
     if rows:
@@ -324,7 +364,7 @@ def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
     unlimited = bool(st.get("unlimited")) or (limit is not None and limit < 0)
 
     points: list[dict] = []
-    topups: list[dict] = []
+    topups = _topup_events(all_samples)
     prev_cycle: Optional[str] = None
     prev_lim: Optional[float] = None
     for s in samples:
@@ -335,17 +375,16 @@ def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
             prev_cycle, prev_lim = cyc_s, lim
             continue
         if prev_cycle is not None and cyc_s != prev_cycle:
-            points.append({"t": s["t"], "b": b, "k": "reset"})
+            points.append({"t": s["t"], "b": b, "k": "reset", "derived": False})
         elif prev_lim is not None and prev_lim <= 0:
-            points.append({"t": s["t"], "b": b, "k": "reset"})
+            points.append({"t": s["t"], "b": b, "k": "reset", "derived": False})
         elif prev_lim is not None and abs(lim - prev_lim) > 1e-9:
             d = round(lim - prev_lim, 4)
-            topups.append({"t": round(s["t"], 3), "d": d, "limit": round(lim, 4)})
             points.append({"t": s["t"], "b": b, "k": "topup", "d": d,
-                           "lim": round(lim, 4)})
+                           "lim": round(lim, 4), "derived": False})
         else:
             points.append({"t": s["t"], "b": b, "k": "use",
-                           "c": s.get("delta"), "m": ""})
+                           "c": s.get("delta"), "m": "", "derived": False})
         prev_cycle, prev_lim = cyc_s, lim
 
     # events: per-request rows when synced, otherwise live sample deltas
@@ -381,8 +420,8 @@ def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
         # the current cycle before that, extend the curve backwards from the
         # synced per-request ledger, pinned to the first observed sample so
         # the derived prefix meets the real samples without a step. Marked
-        # "hist" (the GUI draws it dashed). Nothing is extended across a cycle
-        # reset and earlier cycles are not reconstructed (allowance unknown).
+        # "hist" / "derived" (the GUI draws it dashed). Nothing is extended
+        # across a cycle reset and earlier cycles are not reconstructed.
         t_first, b_first = points[0]["t"], points[0]["b"]
         cyc_start = cyc.get("start_ts")
         if rows and cyc_start is not None and x0 < t_first and cyc_start < t_first:
@@ -392,25 +431,26 @@ def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
                  if bf_from < r["t"] < t_first and float(r.get("c") or 0) > 0),
                 key=lambda r: r["t"])
             total = sum(float(r["c"]) for r in before)
-            if before and total > 0:
-                by_t: dict[float, float] = {}
-                for r in before:
-                    key = round(float(r["t"]), 3)
-                    by_t[key] = by_t.get(key, 0.0) + float(r["c"])
-                bal = b_first + total
-                hist = [{"t": round(bf_from, 3), "b": round(bal, 4), "k": "hist"}]
-                for tt in sorted(by_t):
-                    bal -= by_t[tt]
-                    hist.append({"t": tt, "b": round(max(bal, 0.0), 4), "k": "hist"})
-                points = hist + points
-                backfill = {
-                    "from": _iso(bf_from),
-                    "to": _iso(t_first),
-                    "rows": len(before),
-                    "credits": round(total, 4),
-                    "start_balance": round(b_first + total, 4),
-                    "anchor": round(b_first, 4),
-                }
+            by_t: dict[float, float] = {}
+            for r in before:
+                key = round(float(r["t"]), 3)
+                by_t[key] = by_t.get(key, 0.0) + float(r["c"])
+            bal = b_first + total
+            hist = [{"t": round(bf_from, 3), "b": round(bal, 4), "k": "hist",
+                     "derived": True}]
+            for tt in sorted(by_t):
+                bal -= by_t[tt]
+                hist.append({"t": tt, "b": round(max(bal, 0.0), 4), "k": "hist",
+                             "derived": True})
+            points = hist + points
+            backfill = {
+                "from": _iso(bf_from),
+                "to": _iso(t_first),
+                "rows": len(before),
+                "credits": round(total, 4),
+                "start_balance": round(b_first + total, 4),
+                "anchor": round(b_first, 4),
+            }
         base_b = points[0]["b"]
         # When sampling started inside the selected range, the line starts at
         # the first real sample (or the derived prefix) instead of inventing
@@ -421,14 +461,16 @@ def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
                 base_b = p["b"]
                 base_t = x0
         if st.get("remaining") is not None:
-            points = points + [{"t": round(now, 3), "b": st["remaining"], "k": "live"}]
-        base = {"t": round(base_t, 3), "b": round(base_b, 4), "k": "base"}
+            points = points + [{"t": round(now, 3), "b": st["remaining"],
+                                "k": "live", "derived": not live_ok}]
+        base = {"t": round(base_t, 3), "b": round(base_b, 4), "k": "base",
+                "derived": bool(backfill)}
         sliced = [p for p in points if p["t"] > x0 and p["t"] <= x1 + 1e-3]
         out_points, truncated = _thin(sliced, MAX_SNAPSHOT_POINTS)
         if sliced and out_points and out_points[-1] is not sliced[-1]:
             out_points.append(sliced[-1])
     else:
-        base = {"t": round(x0, 3), "b": 0.0, "k": "base"}
+        base = {"t": round(x0, 3), "b": 0.0, "k": "base", "derived": True}
         cum = 0.0
         out_points = []
         for e in ev_src:
@@ -436,7 +478,7 @@ def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
                 continue
             cum += e["c"]
             out_points.append({"t": e["t"], "b": round(cum, 4), "k": "use",
-                               "c": e["c"], "m": e["m"]})
+                               "c": e["c"], "m": e["m"], "derived": True})
         out_points, truncated = _thin(out_points, MAX_SNAPSHOT_POINTS)
         y_max = out_points[-1]["b"] if out_points else 0.0
     return {
@@ -465,6 +507,7 @@ def _series_live(rng: str, now: float, samples: list[dict], rows: list[dict],
         "tail_extra": 0.0,
         "topups": topups,
         "balance_start": _iso(first_t),
+        "stale_ledger_ignored": stale_dropped,
     }
 
 
@@ -488,6 +531,8 @@ class QuotaTracker:
         self._poll_lock = threading.Lock()
         self.samples: list[dict] = []
         self._observed: Optional[dict] = None
+        self._live_anchor: Optional[float] = None
+        self._last_poll_attempt = 0.0
         self._last_kick = 0.0
         self._err_key: Optional[str] = None
         self._err_log_at = 0.0
@@ -585,6 +630,7 @@ class QuotaTracker:
     def poll_once(self) -> bool:
         """Poll once. Returns True when the snapshot was refreshed."""
         with self._poll_lock:
+            self._last_poll_attempt = self._now()
             key, _source = load_api_key()
             if not key:
                 self._record_error("API Key not configured", "no_key")
@@ -624,6 +670,8 @@ class QuotaTracker:
             return
         sample: Optional[dict] = None
         with self._lock:
+            if self._live_anchor is None:
+                self._live_anchor = round(now, 3)
             prev = self._observed
             if prev is None:
                 sample = {"t": round(now, 3), "since": None, "credit": credit,
@@ -686,9 +734,30 @@ class QuotaTracker:
 
     # ---- background thread -----------------------------------------------
 
+    def ensure_live(self, min_interval: float = 3.0) -> bool:
+        """Poll the live meter if this process has no confirmed reading yet.
+
+        Used by the GUI snapshot endpoint so a newly started / newly synced
+        device never renders a stale persisted ledger tail as live balance.
+        Failed attempts are throttled to avoid stacking blocking requests.
+        """
+        with self._lock:
+            need = self._live_anchor is None or not self.state.get("ok")
+            last_attempt = self._last_poll_attempt
+        if not need:
+            return True
+        if (self._now() - last_attempt) < min_interval:
+            return bool(self.state.get("ok"))
+        return self.poll_once()
+
     def start(self) -> None:
         if self.history is not None:
             self.history.start()
+        # Read the real-time meter before serving any GUI snapshot.
+        try:
+            self.poll_once()
+        except Exception as exc:
+            log(f"quota startup poll failed: {exc}", "WARN")
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
@@ -761,7 +830,10 @@ class QuotaTracker:
         if cs_ts is None:
             cs_ts = parse_cn_time(cyc.get("current"))
 
-        series = _series_live(rng, now, all_samples, hist_rows, st, cyc, status)
+        with self._lock:
+            live_anchor = self._live_anchor
+        series = _series_live(rng, now, all_samples, hist_rows, st, cyc, status,
+                              live_anchor=live_anchor, live_ok=bool(st.get("ok")))
         if hist_rows:
             extra = self._tail_extra()
             first_t = hist_rows[0]["t"]

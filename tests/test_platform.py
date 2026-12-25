@@ -1138,6 +1138,103 @@ class TestQuota(unittest.TestCase):
                 self.assertFalse(q2.poll_once())
             self.assertEqual(q2.state["error_kind"], "no_key")
 
+    def test_stale_ledger_not_shown_as_live_and_prefix_dashed(self):
+        """A new device must anchor to the live meter, not a copied ledger."""
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "q.jsonl"
+            cycle = "2026-12-16 00:00:00"
+            t_now = quota_history.parse_cn_time("2026-12-25 13:09:00")
+            stale = [
+                {"t": t_now - 2 * 86400, "since": None, "credit": 3427.7,
+                 "limit": 4000.0, "cycle": cycle, "delta": None},
+                {"t": t_now - 2 * 86400 + 3600, "since": t_now - 2 * 86400,
+                 "credit": 3427.7, "limit": 6000.0, "cycle": cycle, "delta": None},
+                {"t": t_now - 3600, "since": t_now - 2 * 86400 + 3600,
+                 "credit": 3655.0, "limit": 6000.0, "cycle": cycle, "delta": 227.3},
+            ]
+            path.write_text("".join(json.dumps(s) + "\n" for s in stale), encoding="utf-8")
+            rows = [{"id": "r1", "t": t_now - 1800, "c": 10.0, "m": "m1"}]
+            q = quota.QuotaTracker(
+                path, fetcher=lambda _k: self._payload(4353.68, limit=6000, cycle=cycle),
+                now=lambda: t_now, history=self._StubHistory(rows))
+            self.assertTrue(q.poll_once())
+            snap = q.snapshot("1h")
+            h = snap["history"]
+            self.assertEqual(snap["remaining"], 1646.32)
+            self.assertTrue(h["stale_ledger_ignored"])
+            self.assertEqual(h["backfill"]["credits"], 10.0)
+            self.assertEqual(h["backfill"]["anchor"], 1646.32)
+            self.assertTrue(h["base"]["derived"])
+            # The stale 2345.0 balance is gone; only the live anchor and the
+            # derived prefix (± its 10-credit history backfill) remain.
+            self.assertLessEqual(max(p["b"] for p in h["points"]), 1646.32 + 10.0 + 1e-6)
+            self.assertEqual([p["k"] for p in h["points"]], ["hist", "use", "live"])
+            self.assertTrue(all(p["derived"] for p in h["points"] if p["k"] == "hist"))
+            self.assertFalse(any(p["derived"] for p in h["points"] if p["k"] != "hist"))
+            # Allowance-change note is still preserved from the ledger.
+            self.assertEqual(h["topups"], [{"t": round(t_now - 2 * 86400 + 3600, 3),
+                                            "d": 2000.0, "limit": 6000.0}])
+
+    def test_unchanged_live_balance_anchors_persisted_ledger(self):
+        """A startup poll confirming the same balance still anchors the curve."""
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "q.jsonl"
+            cycle = "2026-12-16 00:00:00"
+            t_now = quota_history.parse_cn_time("2026-12-25 13:09:00")
+            path.write_text(json.dumps({"t": t_now - 3600, "since": None,
+                                        "credit": 4353.68, "limit": 6000.0,
+                                        "cycle": cycle, "delta": None}) + "\n",
+                            encoding="utf-8")
+            rows = [{"id": "r1", "t": t_now - 1800, "c": 10.0, "m": "m1"}]
+            q = quota.QuotaTracker(
+                path, fetcher=lambda _k: self._payload(4353.68, limit=6000, cycle=cycle),
+                now=lambda: t_now, history=self._StubHistory(rows))
+            self.assertTrue(q.poll_once())
+            self.assertEqual(len(q.samples), 1)  # no redundant sample written
+            h = q.snapshot("1h")["history"]
+            self.assertTrue(h["balance_available"])
+            self.assertTrue(h["stale_ledger_ignored"])
+            self.assertEqual(h["backfill"]["anchor"], 1646.32)
+            self.assertTrue(h["base"]["derived"])
+            self.assertEqual([p["k"] for p in h["points"]], ["hist", "use", "live"])
+            self.assertTrue(h["points"][0]["derived"])
+            self.assertFalse(h["points"][-1]["derived"])
+
+    def test_start_polls_live_before_serving(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "q.jsonl"
+            cycle = "2026-12-16 00:00:00"
+            t_now = quota_history.parse_cn_time("2026-12-25 13:09:00")
+            path.write_text(json.dumps({"t": t_now - 3600, "since": None,
+                                        "credit": 3655.0, "limit": 6000.0,
+                                        "cycle": cycle, "delta": None}) + "\n",
+                            encoding="utf-8")
+            q = quota.QuotaTracker(
+                path, fetcher=lambda _k: self._payload(4353.68, limit=6000, cycle=cycle),
+                now=lambda: t_now + 0.0004)
+            q.start()
+            try:
+                snap = q.snapshot("1h")
+                self.assertTrue(snap["ok"])
+                self.assertEqual(snap["remaining"], 1646.32)
+                self.assertTrue(snap["history"]["stale_ledger_ignored"])
+                self.assertTrue(q.ensure_live())
+            finally:
+                q.stop()
+
+    def test_derived_fallback_points_marked(self):
+        with tempfile.TemporaryDirectory() as td:
+            t_now = quota_history.parse_cn_time("2026-12-16 12:00:00")
+            rows = [{"id": "r1", "t": t_now - 600, "c": 12.0, "m": "m1"}]
+            q = quota.QuotaTracker(
+                Path(td) / "q.jsonl",
+                fetcher=lambda _k: self._payload(12.0, limit=-1, cycle="2026-12-16 00:00:00"),
+                now=lambda: t_now, history=self._StubHistory(rows))
+            h = q.snapshot("1h")["history"]
+            self.assertFalse(h["balance_available"])
+            self.assertTrue(h["base"]["derived"])
+            self.assertTrue(all(p["derived"] for p in h["points"]))
+
 
 class TestQuotaHistory(unittest.TestCase):
     def test_normalize_cookie(self):
@@ -1403,7 +1500,8 @@ class TestFrontendAssets(unittest.TestCase):
                        "/api/quota/auth", "/api/quota/auth/import-chrome",
                        "setQuotaView", "drawQuotaChart", "loadQuota", "refreshQuota",
                        "syncQuotaHistory", "saveQuotaAuth", "importQuotaAuthChrome",
-                       "setInterval(refreshMerged, 5000)"):
+                       "setInterval(() => refreshMerged(false), 5000)",
+                       "refreshMerged(true)", "pts[i].derived", "stroke-dasharray"):
             self.assertIn(needle, js)
         for word in ("账户额度", "余额", "单次扣减", "消耗速率", "本计费周期",
                      'value="30d"', "同步历史", "后台登录态", "qauthdlg"):
@@ -1444,9 +1542,10 @@ class TestFrontendAssets(unittest.TestCase):
         for needle in ('id="qrange" onchange="onRangeChange()"', 'id="logcolfilter"',
                        'id="logcolmenu"', 'id="logscroll"', 'id="logprev"', 'id="lognext"'):
             self.assertIn(needle, html)
-        for needle in ("function onRangeChange()", "function refreshMerged()",
+        for needle in ("function onRangeChange()", "function refreshMerged(force)",
                        "window_start", "LOG_PAGE_SIZE = 20", "toggleLogColMenu",
-                       "onLogColsChange", "realHitRate", "setInterval(refreshMerged, 5000)"):
+                       "onLogColsChange", "realHitRate",
+                       "setInterval(() => refreshMerged(false), 5000)"):
             self.assertIn(needle, js)
         self.assertIn(".log-scroll { max-height: 360px", css)
 

@@ -299,7 +299,12 @@ class Bridge:
 
         if method == "GET" and p == "/api/quota":
             range_key = (query.get("range") or [quota.DEFAULT_RANGE])[0]
+            refresh = (query.get("refresh") or ["0"])[0] in ("1", "true", "yes")
             try:
+                if refresh:
+                    await asyncio.to_thread(self.quota.poll_once)
+                else:
+                    await asyncio.to_thread(self.quota.ensure_live)
                 return 200, self._quota_snapshot(range_key), "application/json"
             except ValueError as exc:
                 return 400, api_error(str(exc), "invalid_request_error", "invalid_range"), "application/json"

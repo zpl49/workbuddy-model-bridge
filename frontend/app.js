@@ -677,11 +677,11 @@ async function loadStats() {
   }
 }
 
-async function refreshMerged() {
+async function refreshMerged(force) {
   if (MERGED_RUNNING) return;
   MERGED_RUNNING = true;
   try {
-    const ok = await loadQuota();
+    const ok = await loadQuota(force);
     if (ok) await loadStats();
   } finally {
     MERGED_RUNNING = false;
@@ -968,9 +968,10 @@ function renderQuota() {
   drawQuotaChart(d);
 
   const notes = [];
+  if (h.backfill) notes.push('虚线：采样前按请求明细回推（推算值）');
+  else if (h.stale_ledger_ignored) notes.push('虚线：已按实时余额重新锚定，推算段以虚线显示');
   if (h.mode === 'admin') {
     if (sy.error) notes.push('同步失败：' + sy.error);
-    if (h.backfill) notes.push('虚线：采样前按请求明细回推');
   } else {
     notes.push('仅本机采样' + (d.series_start ? '（' + fmtFull(d.series_start) + ' 起）' : ''));
     const lg = sy.login || {};
@@ -1018,10 +1019,12 @@ function drawQuotaChart(d) {
     limitedPlot = h.balance_available !== false && d.unlimited !== true;
     const baseV = Number(h.base && h.base.b);
     const baseT = Math.max(x0, Number(h.base && h.base.t) || x0);
-    pts.push({ t: baseT, v: isFinite(baseV) ? baseV : 0, k: 'base' });
+    pts.push({ t: baseT, v: isFinite(baseV) ? baseV : 0, k: 'base',
+      derived: !!(h.base && h.base.derived) });
     for (const p of (h.points || [])) {
       if (p.b == null || !isFinite(p.b) || p.t <= x0) continue;
-      pts.push({ t: p.t, v: p.b, k: p.k, c: p.c, m: p.m, d: p.d, lim: p.lim });
+      pts.push({ t: p.t, v: p.b, k: p.k, c: p.c, m: p.m, d: p.d, lim: p.lim,
+        derived: !!p.derived || p.k === 'hist' });
     }
     let maxV = 0;
     for (const p of pts) if (p.v > maxV) maxV = p.v;
@@ -1135,17 +1138,24 @@ function drawQuotaChart(d) {
     const xl = sx(pts[0].t).toFixed(1);
     const area = full + 'L' + xr + ',' + bottom.toFixed(1) + 'L' + xl + ',' + bottom.toFixed(1) + 'Z';
     svg += '<path d="' + area + '" fill="url(#qgrad)"/>';
-    // Points before real-time sampling began are reconstructed from the
-    // per-request ledger (k === 'hist'): draw that prefix dashed.
-    let histCut = -1;
-    for (let i = 0; i < pts.length; i++) if (pts[i].k === 'hist') histCut = i;
-    const solidFrom = histCut >= 0 && histCut < pts.length - 1 ? histCut : 0;
+    // Every derived segment (backfilled from request rows, or inferred from
+    // a stale ledger) is drawn dashed. The step into the first live point is
+    // dashed too, so a reconstructed balance never looks like a real drop.
+    let solidFrom = 0;
+    for (let i = 0; i < pts.length; i++) {
+      if (pts[i].derived) solidFrom = Math.min(pts.length - 1, i + 1);
+    }
+    const allDerived = pts.length > 0 && solidFrom === pts.length - 1 && pts[solidFrom].derived;
     if (solidFrom > 0) {
-      svg += '<path d="' + stepPath(0, solidFrom) + '" fill="none" stroke="var(--acc)" stroke-width="2"'
+      const dpath = stepPath(0, solidFrom)
+        + (allDerived ? 'L' + xr + ',' + sy(lastV).toFixed(1) : '');
+      svg += '<path d="' + dpath + '" fill="none" stroke="var(--acc)" stroke-width="2"'
         + ' stroke-dasharray="5 4" opacity="0.65" stroke-linejoin="round"/>';
     }
-    const solid = (solidFrom > 0 ? stepPath(solidFrom, pts.length - 1) + 'L' + xr + ',' + sy(lastV).toFixed(1) : full);
-    svg += '<path d="' + solid + '" fill="none" stroke="var(--acc)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+    if (!allDerived) {
+      const solid = (solidFrom > 0 ? stepPath(solidFrom, pts.length - 1) + 'L' + xr + ',' + sy(lastV).toFixed(1) : full);
+      svg += '<path d="' + solid + '" fill="none" stroke="var(--acc)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+    }
     for (const p of pts) {
       if (p.k === 'topup') {
         svg += '<circle cx="' + sx(p.t).toFixed(1) + '" cy="' + sy(p.v).toFixed(1)
@@ -1222,8 +1232,11 @@ function initQuotaChartHover() {
       } else if (p.k === 'topup') {
         rows.push('<div><span class="m">额度调整 </span><b>+' + fmtQ(p.d, 2) + '</b>'
           + (p.lim != null ? '<span class="m"> → 额度 ' + fmtQ(p.lim, 0) + '</span>' : '') + '</div>');
-      } else if (p.k === 'hist') {
-        rows.push('<div class="m">按后台请求明细回推（非实时采样）</div>');
+      }
+      if (p.derived) {
+        rows.push('<div class="m">' + (p.k === 'hist'
+          ? '按后台请求明细回推（虚线推算值，非实时采样）'
+          : '虚线推算值（非实时采样）') + '</div>');
       } else if (p.k === 'live') {
         rows.push('<div class="m">实时余额（' + (d.updated_at ? fmtClock(d.updated_at) : '—') + ' 采样）</div>');
       } else if (p.k === 'base') {
@@ -1279,11 +1292,12 @@ function quotaRange() {
 
 let QUOTA_SEQ = 0;
 
-async function loadQuota() {
+async function loadQuota(force) {
   const seq = ++QUOTA_SEQ;
   const rkey = quotaRange();
   try {
-    const r = await apiFetch('/api/quota?range=' + encodeURIComponent(rkey));
+    const r = await apiFetch('/api/quota?range=' + encodeURIComponent(rkey)
+      + (force ? '&refresh=1' : ''));
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const d = await r.json();
     if (seq !== QUOTA_SEQ || rkey !== quotaRange()) return false;
@@ -1527,9 +1541,9 @@ setUsageTab(USAGE_TAB);
 loadConfig(true);
 loadUpstream();
 loadKeyStatus();
-refreshMerged();
+refreshMerged(true);
 initQuotaChartHover();
-setInterval(refreshMerged, 5000);
+setInterval(() => refreshMerged(false), 5000);
 setInterval(() => loadConfig(false), 30000);
 setInterval(() => loadUpstream(false), 20000);
 let __qResizeT = 0;
