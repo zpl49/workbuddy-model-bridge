@@ -2256,14 +2256,16 @@ class TestLocalLoginState(unittest.TestCase):
     def test_sniff_login_profile_prefers_devtools_session(self):
         from backend import browser_cookies as bc
         with mock.patch.object(bc, "login_profile_dir", return_value=Path("/tmp/lp")), \
-                mock.patch.object(bc, "load_profile_ua", return_value="UA-CDP"), \
+                mock.patch.object(bc, "load_profile_ua", return_value="UA-SAVED"), \
+                mock.patch.object(bc, "cdp_user_agent", return_value="UA-LIVE"), \
+                mock.patch.object(bc, "save_profile_ua"), \
                 mock.patch.object(bc, "cdp_profile_cookie",
                                   return_value="session=A; session_2=B"), \
                 mock.patch.object(bc, "login_profile_store") as store:
             header, entry = bc.sniff_login_profile()
         self.assertEqual(header, "session=A; session_2=B")
         self.assertEqual(entry["status"], "ok")
-        self.assertEqual(entry["ua"], "UA-CDP")
+        self.assertEqual(entry["ua"], "UA-LIVE")
         store.assert_not_called()
 
     def test_sniff_login_profile_falls_back_to_cookie_db(self):
@@ -2279,6 +2281,20 @@ class TestLocalLoginState(unittest.TestCase):
             header, entry = bc.sniff_login_profile()
         self.assertEqual(header, "session=A; session_2=B")
         self.assertEqual(entry["status"], "ok")
+
+    def test_sniff_login_profile_allow_db_false_never_touches_db(self):
+        from backend import browser_cookies as bc
+        with mock.patch.object(bc, "login_profile_dir", return_value=Path("/tmp/lp")), \
+                mock.patch.object(bc, "cdp_profile_cookie", return_value=None), \
+                mock.patch.object(bc, "load_profile_ua", return_value="UA-1"), \
+                mock.patch.object(bc, "login_profile_store") as store, \
+                mock.patch.object(bc, "_probe_store") as probe:
+            header, entry = bc.sniff_login_profile(allow_db=False)
+        self.assertIsNone(header)
+        self.assertEqual(entry["status"], "no_session")
+        self.assertEqual(entry["ua"], "UA-1")
+        store.assert_not_called()
+        probe.assert_not_called()
 
     def _usage_caller(self, ok_token="GOOD"):
         def caller(cookie, body):
@@ -2328,7 +2344,10 @@ class TestLocalLoginState(unittest.TestCase):
             now = quota_history.parse_cn_time("2026-12-23 12:00:00")
             polls = {"n": 0}
 
-            def fake_sniff(host=bc.HOST):
+            allow_db_seen = []
+
+            def fake_sniff(host=bc.HOST, allow_db=True):
+                allow_db_seen.append(allow_db)
                 polls["n"] += 1
                 if polls["n"] < 2:
                     return None, {"status": "no_session"}
@@ -2343,13 +2362,16 @@ class TestLocalLoginState(unittest.TestCase):
                                               "profile_dir": str(td)})
             with mock.patch.object(bc, "sniff_login_profile", side_effect=fake_sniff), \
                     mock.patch.object(bc, "pid_alive", return_value=True), \
+                    mock.patch.object(bc, "_cdp_reachable", return_value=True), \
                     mock.patch.object(bc, "close_browser", side_effect=lambda pid: closed.update(pid=pid)):
                 st = h.start_browser_login()
                 self.assertEqual(st["state"], "waiting")
-                for _ in range(40):
+                for _ in range(50):
                     time.sleep(0.2)
                     if h.login_state()["state"] != "waiting":
                         break
+            self.assertTrue(allow_db_seen)
+            self.assertTrue(all(v is False for v in allow_db_seen))
             self.assertEqual(h.login_state()["state"], "done")
             self.assertEqual(closed.get("pid"), 4242)
             self.assertTrue(h.status()["has_auth"])
@@ -2365,13 +2387,15 @@ class TestLocalLoginState(unittest.TestCase):
             h = quota_history.UsageHistory(
                 td / "h.jsonl", td / "a.json", caller=self._usage_caller(),
                 now=lambda: now, login_timeout=15,
-                browser_launcher=lambda url: {"pid": 4243, "browser": "Chrome"})
+                browser_launcher=lambda url: {"pid": 4243, "browser": "Chrome",
+                                              "profile_dir": str(td)})
             with mock.patch.object(bc, "sniff_login_profile",
                                    return_value=(None, {"status": "no_session"})), \
                     mock.patch.object(bc, "pid_alive", return_value=False), \
+                    mock.patch.object(bc, "_cdp_reachable", return_value=False), \
                     mock.patch.object(bc, "close_browser"):
                 h.start_browser_login()
-                for _ in range(40):
+                for _ in range(50):
                     time.sleep(0.2)
                     if h.login_state()["state"] != "waiting":
                         break
@@ -2427,15 +2451,19 @@ class TestLocalLoginState(unittest.TestCase):
             with mock.patch.object(bc, "find_browser",
                                    return_value=("Chrome", td / "chrome.exe")), \
                     mock.patch.object(bc, "login_profile_dir", return_value=td), \
+                    mock.patch.object(bc, "_version_from_exe", return_value="159.0.8154.113"), \
                     mock.patch.object(bc, "subprocess") as sp:
                 sp.DEVNULL = -3
                 sp.Popen.side_effect = fake_popen
                 info = bc.launch_login_browser("https://www.workbuddy.cn/profile/usage")
-            ua = info["ua"]
-            self.assertTrue(ua.startswith("Mozilla/5.0 ("))
-            self.assertIn(f"--user-agent={ua}", seen["args"])
-            self.assertIn("--remote-debugging-port=0", seen["args"])
-            self.assertEqual(bc.load_profile_ua(td), ua)
+                ua = info["ua"]
+                self.assertIn("Chrome/159.0.0.0", ua)
+                self.assertTrue(ua.startswith("Mozilla/5.0 ("))
+                self.assertIn(f"--user-agent={ua}", seen["args"])
+                self.assertIn("--remote-debugging-port=0", seen["args"])
+                self.assertEqual(bc.load_profile_ua(td), ua)
+                self.assertIn(777, bc._PROCS)
+                bc._PROCS.pop(777, None)
 
     def test_probe_and_save_use_candidate_user_agent(self):
         from backend import browser_cookies as bc
@@ -2831,4 +2859,219 @@ class TestLiveModelSync(unittest.TestCase):
                     self.assertEqual([m["id"] for m in v1["data"]], ["external", "m2"])
                 finally:
                     b.stop_catalogue_loop()
+
+
+class TestApiKeyPreAuth(unittest.TestCase):
+    def _bridge(self, td, cat, mf=None):
+        import types
+        from backend import server
+        mf = Path(mf or (Path(td) / "models.json"))
+        patchers = [
+            mock.patch.object(server, "upstream_catalogue", return_value=cat),
+            mock.patch.object(server, "write_registry"),
+            mock.patch.object(server, "Stats"),
+            mock.patch.object(server.quota_history, "UsageHistory"),
+            mock.patch.object(server.quota, "QuotaTracker"),
+            mock.patch.object(server.free_quota, "FreeQuotaTracker"),
+        ]
+        for p in patchers:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in reversed(patchers)])
+        b = server.Bridge(types.SimpleNamespace(port=15799, models_file=str(mf)))
+        self.addCleanup(b.stop_catalogue_loop)
+        return b
+
+    def test_product_json_fallback_is_not_persisted_as_exposed_models(self):
+        from backend.config import DEFAULT_MODELS
+        cat = {"models": [{"id": "glm-5.0"}, {"id": "deepseek-v4-pro"}],
+               "source": "product.json", "fetched_at": 1.0, "error": "no API key"}
+        with tempfile.TemporaryDirectory() as td:
+            mf = Path(td) / "models.json"
+            b = self._bridge(td, cat, mf)
+            self.assertFalse(mf.exists())
+            self.assertTrue(b._models_provisional)
+            self.assertEqual(b.models, DEFAULT_MODELS)
+
+    def test_bad_key_401_and_network_error_never_overwrite_saved_key(self):
+        import asyncio
+        import urllib.error
+        from backend import server
+        from backend import credentials
+        cat = {"models": [], "source": "product.json", "fetched_at": 1.0, "error": "no API key"}
+        with tempfile.TemporaryDirectory() as td:
+            key_file = Path(td) / "api-key.txt"
+            b = self._bridge(td, cat, Path(td) / "models.json")
+            with mock.patch.object(credentials, "KEY_FILE", key_file), \
+                    mock.patch.object(server.models_mod, "verify_api_key",
+                                      return_value=[{"id": "m1", "name": "m1"}]), \
+                    mock.patch.object(server.models_mod, "cache_account_models"):
+                st, body, _ = asyncio.run(b.route("POST", "/api/key", {"key": "good-key-1"}, {}))
+                self.assertEqual(st, 200)
+                self.assertTrue(body.get("verified"))
+
+                with mock.patch.object(server.models_mod, "verify_api_key",
+                                       side_effect=urllib.error.HTTPError("u", 401, "no", {}, None)):
+                    st, body, _ = asyncio.run(b.route("POST", "/api/key", {"key": "bad-key"}, {}))
+                self.assertEqual(st, 401)
+                self.assertEqual(body["error"]["code"], "invalid_api_key")
+                self.assertEqual(key_file.read_text(encoding="utf-8").strip(), "good-key-1")
+
+                with mock.patch.object(server.models_mod, "verify_api_key",
+                                       side_effect=TimeoutError("timed out")):
+                    st, body, _ = asyncio.run(b.route("POST", "/api/key", {"key": "slow-key"}, {}))
+                self.assertEqual(st, 502)
+                self.assertEqual(body["error"]["code"], "key_verify_failed")
+                self.assertEqual(key_file.read_text(encoding="utf-8").strip(), "good-key-1")
+
+    def test_verified_key_upgrades_only_provisional_models(self):
+        import asyncio
+        from backend import server, credentials
+        fallback = {"models": [{"id": "glm-5.0"}], "source": "product.json",
+                    "fetched_at": 1.0, "error": "no API key"}
+        acct = [{"id": f"m{i}", "name": f"M{i}"} for i in range(5)]
+        with tempfile.TemporaryDirectory() as td:
+            key_file = Path(td) / "api-key.txt"
+            mf = Path(td) / "models.json"
+            b = self._bridge(td, fallback, mf)
+            with mock.patch.object(credentials, "KEY_FILE", key_file), \
+                    mock.patch.object(server.models_mod, "verify_api_key", return_value=acct), \
+                    mock.patch.object(server.models_mod, "cache_account_models"):
+                st, body, _ = asyncio.run(b.route("POST", "/api/key", {"key": "good-key"}, {}))
+                self.assertEqual(st, 200)
+                self.assertTrue(body["models_synced"])
+                self.assertEqual([m["id"] for m in b.models], [f"m{i}" for i in range(5)])
+                self.assertFalse(b._models_provisional)
+
+                # User curates their own list: a later key rotation must not clobber it.
+                custom = [{"id": "mine", "name": "Mine", "real_model": "m1"}]
+                st, _, _ = asyncio.run(b.route("POST", "/api/models", {"models": custom}, {}))
+                self.assertEqual(st, 200)
+                st, body, _ = asyncio.run(b.route("POST", "/api/key", {"key": "good-key-2"}, {}))
+                self.assertEqual(st, 200)
+                self.assertFalse(body["models_synced"])
+                self.assertEqual([m["id"] for m in b.models], ["mine"])
+
+
+class TestLoginProcessAndSniffFixes(unittest.TestCase):
+    def test_safe_storage_service_per_browser(self):
+        from backend import browser_cookies as bc
+        db = Path("/tmp/Cookies")
+        cases = [("chrome", "Chrome Safe Storage"), ("edge", "Microsoft Edge Safe Storage"),
+                 ("brave", "Brave Safe Storage"), ("workbuddy-app", "WorkBuddy Safe Storage")]
+        for src, expected in cases:
+            s = bc.Store(src, src, "chromium", db, Path("/tmp"))
+            self.assertEqual(bc._safe_storage_service(s), expected)
+
+    def test_mac_keychain_key_cached_per_service_and_errors_throttled(self):
+        import types
+        from backend import browser_cookies as bc
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append(args)
+            svc = args[args.index("-s") + 1]
+            if svc == "Missing Safe Storage":
+                return types.SimpleNamespace(returncode=44, stdout=b"", stderr=b"not found")
+            return types.SimpleNamespace(returncode=0, stdout=(svc + "-pw\n").encode(), stderr=b"")
+
+        with mock.patch.object(bc, "_MAC_KEY", {}), \
+                mock.patch.object(bc.subprocess, "run", side_effect=fake_run):
+            k1 = bc._mac_safe_storage_key("Chrome Safe Storage")
+            k2 = bc._mac_safe_storage_key("Microsoft Edge Safe Storage")
+            self.assertNotEqual(k1, k2)
+            self.assertEqual(len(calls), 2)
+            bc._mac_safe_storage_key("Chrome Safe Storage")
+            self.assertEqual(len(calls), 2)  # cached success
+
+            with self.assertRaises(ValueError):
+                bc._mac_safe_storage_key("Missing Safe Storage")
+            with self.assertRaises(ValueError):
+                bc._mac_safe_storage_key("Missing Safe Storage")
+            self.assertEqual(len(calls), 3)  # error cached, no repeated prompt/hang
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX zombie semantics")
+    def test_pid_alive_reaps_zombie_child(self):
+        from backend import browser_cookies as bc
+        zombie = subprocess.Popen([sys.executable, "-c", "pass"])
+        time.sleep(0.4)
+        # Never call poll()/wait() first: on POSIX the child is an unreaped
+        # zombie where os.kill(pid, 0) still succeeds.
+        self.assertFalse(bc.pid_alive(zombie.pid))
+        self.assertFalse(bc.pid_alive(zombie.pid))
+
+    def test_close_browser_terminates_and_reaps_tracked_proc(self):
+        from backend import browser_cookies as bc
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            with bc._PROCS_LOCK:
+                bc._PROCS[proc.pid] = proc
+            self.assertTrue(bc.pid_alive(proc.pid))
+            with mock.patch.object(bc, "_devtools_endpoint", return_value=None):
+                bc.close_browser(proc.pid)
+            self.assertFalse(bc.pid_alive(proc.pid))
+            self.assertNotIn(proc.pid, bc._PROCS)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def test_start_browser_login_reopens_after_dead_waiting_window(self):
+        from backend import browser_cookies as bc
+        with tempfile.TemporaryDirectory() as td:
+            now = quota_history.parse_cn_time("2026-12-23 12:00:00")
+            launches = []
+
+            def launcher(url):
+                launches.append(url)
+                return {"pid": 8800 + len(launches), "browser": "Chrome",
+                        "profile_dir": td, "ua": "UA-X"}
+
+            h = quota_history.UsageHistory(
+                Path(td) / "h.jsonl", Path(td) / "a.json",
+                caller=lambda c, b: (200, '{"code":0,"data":{"data":[]}}'),
+                now=lambda: now, login_timeout=5, browser_launcher=launcher)
+            with mock.patch.object(bc, "pid_alive", return_value=False), \
+                    mock.patch.object(bc, "_cdp_reachable", return_value=False), \
+                    mock.patch.object(bc, "close_browser"), \
+                    mock.patch.object(bc, "sniff_login_profile",
+                                      return_value=(None, {"status": "no_session"})):
+                h._login.update(state="waiting", pid=4242, started_at=now)
+                st = h.start_browser_login()
+                self.assertEqual(st["state"], "waiting")
+                self.assertEqual(st["pid"], 8801)
+                self.assertEqual(len(launches), 1)
+                for _ in range(120):
+                    if h.login_state()["state"] != "waiting":
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(h.login_state()["state"], "failed")
+                # Once failed, another click opens a brand-new window immediately.
+                st2 = h.start_browser_login()
+                self.assertEqual(st2["state"], "waiting")
+                self.assertEqual(len(launches), 2)
+                h.stop()
+
+    def test_version_from_exe_detects_macos_framework_layout(self):
+        from backend import browser_cookies as bc
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "Google Chrome.app" / "Contents"
+            exe = base / "MacOS" / "Google Chrome"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"")
+            ver = base / "Frameworks" / "Google Chrome Framework.framework" / "Versions" / "159.0.8154.113"
+            ver.mkdir(parents=True)
+            with mock.patch.object(bc, "IS_MAC", True):
+                self.assertEqual(bc._version_from_exe(exe), "159.0.8154.113")
+
+    def test_firefox_ua_uses_firefox_platform_token_on_mac(self):
+        from backend import browser_cookies as bc
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "compatibility.ini").write_text("LastVersion=145.0_20261201000000\n", encoding="utf-8")
+            with mock.patch.object(bc, "IS_WIN", False), mock.patch.object(bc, "IS_MAC", True):
+                ua = bc._firefox_ua(p)
+            self.assertEqual(
+                ua, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:145.0) "
+                    "Gecko/20100101 Firefox/145.0")
 

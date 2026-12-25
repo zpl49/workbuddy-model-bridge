@@ -159,6 +159,26 @@ def _fetch_account_models(api_key: str, timeout: float = MODELS_FETCH_TIMEOUT_S)
     return _normalize_account_catalogue(payload)
 
 
+def verify_api_key(api_key: str, timeout: float = MODELS_FETCH_TIMEOUT_S) -> list[dict]:
+    """Validate an API Key against the account model endpoint.
+
+    Raises urllib.error.HTTPError on HTTP errors (401/403 = bad key) and other
+    exceptions on network/parse failure. Does not touch disk or cache.
+    """
+    key = (api_key or "").strip()
+    if not key:
+        raise ValueError("API Key is empty")
+    models = _fetch_account_models(key, timeout=timeout)
+    if not models:
+        raise ValueError("上游未返回可用聊天模型，无法确认 Key 可用")
+    return models
+
+
+def cache_account_models(models: list[dict], api_key: str) -> None:
+    """Store a verified account catalogue snapshot for ``api_key``."""
+    _store(list(models), _key_fingerprint(api_key), time.time(), "account", None)
+
+
 def product_config_path() -> Optional[Path]:
     env = os.environ.get("WORKBUDDY_PRODUCT_JSON")
     if env and Path(env).exists():

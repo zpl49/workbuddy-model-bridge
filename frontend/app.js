@@ -28,6 +28,7 @@ function copyField(id) { copyRaw($(id).textContent); }
 let SAVED_MODELS = [];
 let MODELS_REV = null;
 let INSTANCE_ID = null;
+let MODELS_PROVISIONAL = false;
 let CONFIG_SEQ = 0;
 let UPSTREAM_SEQ = 0;
 
@@ -48,8 +49,16 @@ function renderModelState() {
   const el = $('modelstate');
   if (!el) return;
   const dirty = isModelsDirty();
-  el.textContent = dirty ? '有未保存修改（保存后才影响 /v1/models）' : ('与后端一致 · ' + SAVED_MODELS.length + ' 个');
-  el.className = dirty ? 'tip warn' : 'tip';
+  if (dirty) {
+    el.textContent = '有未保存修改（保存后才影响 /v1/models）';
+    el.className = 'tip warn';
+  } else if (MODELS_PROVISIONAL) {
+    el.textContent = '临时列表（保存 Key 后自动换成账号目录，或手动保存固定）';
+    el.className = 'tip warn';
+  } else {
+    el.textContent = '与后端一致 · ' + SAVED_MODELS.length + ' 个';
+    el.className = 'tip';
+  }
 }
 
 function showModelSyncBar(text) {
@@ -84,6 +93,7 @@ async function loadConfig(forceModels) {
     const backendChanged = !sameModelTable(next, SAVED_MODELS);
     SAVED_MODELS = next;
     MODELS_REV = d.models_rev != null ? d.models_rev : MODELS_REV;
+    MODELS_PROVISIONAL = d.models_provisional === true;
 
     if (prevInst && prevInst !== d.instance_id) {
       // Bridge restarted: local draft belonged to a dead process. Sync to backend truth.
@@ -248,6 +258,7 @@ async function saveModels() {
     SAVED_MODELS = d.models || models;
     MODELS_REV = d.models_rev != null ? d.models_rev : MODELS_REV;
     INSTANCE_ID = d.instance_id || INSTANCE_ID;
+    MODELS_PROVISIONAL = false;
     renderModels(SAVED_MODELS);
     hideModelSyncBar();
     renderModelState();
@@ -707,8 +718,10 @@ function setKeyStatus(text, cls) {
 async function loadKeyStatus() {
   try {
     const d = await (await apiFetch('/api/key-status')).json();
-    if (d.configured) setKeyStatus(d.masked + ' · ' + d.source, 'ok');
-    else setKeyStatus('未配置', 'warn');
+    if (d.configured) {
+      const label = d.source === 'env' ? '环境变量生效（覆盖文件 Key）' : '文件已配置';
+      setKeyStatus(d.masked + ' · ' + label, d.source === 'env' ? 'warn' : '');
+    } else setKeyStatus('未配置', 'warn');
   } catch (e) { setKeyStatus('检测失败', 'err'); }
 }
 
@@ -722,19 +735,23 @@ function toggleKey() {
 async function saveKey() {
   const k = $('apikey').value.trim();
   if (!k) return setKeyStatus('请输入 Key', 'err');
+  setKeyStatus('正在向上游校验 Key…', '');
   try {
     const r = await apiFetch('/api/key', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key: k }),
     });
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error?.message || '保存失败');
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error?.message || ('HTTP ' + r.status));
     $('apikey').value = '';
-    setKeyStatus(d.masked, 'ok');
     // Key save can change backend upstream catalogue and exposed models.
+    // Set the verified status last so loadKeyStatus() does not overwrite it.
     await Promise.all([loadUpstream(true), loadConfig(true), loadKeyStatus()]);
+    setKeyStatus(d.masked + ' · 已校验', 'ok');
     runDiag();
-  } catch (e) { setKeyStatus('保存失败', 'err'); }
+  } catch (e) {
+    setKeyStatus('Key 保存失败：' + (e.message || '网络错误'), 'err');
+  }
 }
 
 async function deleteKey() {
@@ -1432,6 +1449,10 @@ function maybeAutoConnectQuota() {
   if (sy.has_auth && sy.ok) return;
   const lg = sy.login || {};
   if (lg.state === 'waiting') { startQuotaLoginPolling(); return; }
+  // Skip a guaranteed-to-fail auto POST when a local scan already found zero
+  // usable session cookies; manual retry stays available on the dialog button.
+  const srcs = Array.isArray(sy.local_sources) ? sy.local_sources : [];
+  if (srcs.length && !srcs.some((s) => s && s.status === 'ok')) return;
   QUOTA_AUTO_TRIED_AT = Date.now();
   autoConnectQuotaAuth(true);
 }
@@ -1502,6 +1523,8 @@ function startQuotaLoginPolling() {
         stopQuotaLoginPolling();
         quotaAuthMsg(lg.error || '登录未完成', 'err');
         loadQuotaAuthSources();
+      } else if (lg.state === 'waiting' && lg.detail) {
+        quotaAuthMsg(lg.detail, 'warn');
       }
     } catch (e) {}
   }, 1500);

@@ -35,6 +35,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
@@ -51,8 +52,13 @@ DEFAULT_LOGIN_URL = "https://www.workbuddy.cn/profile/usage"
 # (a different OS/version string yields HTTP 401 invalid_token). The login
 # window is launched with an explicit --user-agent; this is only the fallback
 # when the real browser version cannot be detected.
-DEFAULT_CHROME_MAJOR = "131"
+DEFAULT_CHROME_MAJOR = "159"
 UA_FILE = ".bridge-ua"
+
+# Popen handles for login browser processes launched by this bridge, used to
+# reap exited children instead of mistaking POSIX zombies for live windows.
+_PROCS: dict[int, subprocess.Popen] = {}
+_PROCS_LOCK = threading.Lock()
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -318,7 +324,9 @@ def copy_cookie_db(db: Path) -> str:
 # ---- platform decryption ---------------------------------------------------
 
 _WIN_KEY_CACHE: dict[str, Optional[bytes]] = {}
-_MAC_KEY: dict[str, str] = {}
+# Per-keychain-service cache: {"key": hex} on success, {"err": msg, "err_at": ts} on failure.
+_MAC_KEY: dict[str, dict] = {}
+_MAC_KEY_ERR_TTL_S = 60.0
 
 
 def _win_dpapi_unprotect(blob: bytes) -> bytes:
@@ -364,14 +372,39 @@ def _win_os_crypt_key(user_data_dir: Path) -> Optional[bytes]:
     return out
 
 
-def _mac_safe_storage_key() -> str:
-    if "key" in _MAC_KEY:
-        return _MAC_KEY["key"]
-    pw = subprocess.check_output(
-        ["security", "find-generic-password", "-s", "Chrome Safe Storage", "-w"],
-        timeout=8).strip()
-    key = hashlib.pbkdf2_hmac("sha1", pw, b"saltysalt", 1003, 16).hex()
-    _MAC_KEY["key"] = key
+def _safe_storage_service(store: "Store") -> str:
+    """macOS Keychain item name for a Chromium store's own app."""
+    src = (store.source or "").lower()
+    if src == "edge":
+        return "Microsoft Edge Safe Storage"
+    if src == "brave":
+        return "Brave Safe Storage"
+    if src == "workbuddy-app":
+        return "WorkBuddy Safe Storage"
+    return "Chrome Safe Storage"
+
+
+def _mac_safe_storage_key(service: str = "Chrome Safe Storage") -> str:
+    now = _time_now()
+    ent = _MAC_KEY.get(service)
+    if ent:
+        if "key" in ent:
+            return ent["key"]
+        if now - float(ent.get("err_at") or 0) < _MAC_KEY_ERR_TTL_S:
+            raise ValueError(ent.get("err") or "keychain read failed")
+    try:
+        proc = subprocess.run(
+            ["security", "find-generic-password", "-s", service, "-w"],
+            capture_output=True, timeout=6, check=False)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            raise ValueError(f"Keychain 中未找到 {service} 密钥（或拒绝访问）")
+        pw = proc.stdout.strip()
+        key = hashlib.pbkdf2_hmac("sha1", pw, b"saltysalt", 1003, 16).hex()
+    except Exception as exc:
+        msg = str(exc)[:120] or "keychain read failed"
+        _MAC_KEY[service] = {"err": msg, "err_at": now}
+        raise ValueError(msg) from exc
+    _MAC_KEY[service] = {"key": key}
     return key
 
 
@@ -399,7 +432,8 @@ def _strip_host_prefix(out: bytes, host: str) -> bytes:
 
 def decrypt_cookie_value(host: str, encrypted: bytes,
                          key: Optional[bytes] = None,
-                         user_data_dir: Optional[Path] = None) -> str:
+                         user_data_dir: Optional[Path] = None,
+                         service: Optional[str] = None) -> str:
     """Decrypt one Chromium cookie value for the current OS.
 
     Raises AppBoundEncrypted for v20 values, ValueError when undecryptable.
@@ -433,7 +467,7 @@ def decrypt_cookie_value(host: str, encrypted: bytes,
             raise ValueError(f"cookie decrypt failed: {exc}") from exc
 
     if IS_MAC:
-        key_hex = _mac_safe_storage_key()
+        key_hex = _mac_safe_storage_key(service or "Chrome Safe Storage")
         out = _openssl_cbc_decrypt(key_hex, encrypted[3:])
         if out is None:
             raise ValueError("cookie decrypt failed")
@@ -515,6 +549,21 @@ def _version_from_exe(exe: Path) -> Optional[str]:
     except IndexError:
         pass
     best: Optional[str] = None
+    if IS_MAC:
+        # macOS .app bundle: .../Contents/Frameworks/<App> Framework.framework/Versions/<ver>
+        dirs = []
+        try:
+            fw = exe.parents[1] / "Frameworks"
+            dirs = sorted(fw.glob("*.framework/Versions/*"))
+        except (IndexError, OSError):
+            dirs = []
+        for child in dirs:
+            name = child.name
+            if re.match(r"^\d+\.\d+\.\d+\.\d+$", name) and (
+                    best is None or _version_key(name) > _version_key(best)):
+                best = name
+        if best:
+            return best
     for d in dirs:
         try:
             children = list(d.iterdir())
@@ -528,6 +577,19 @@ def _version_from_exe(exe: Path) -> Optional[str]:
         if best:
             break
     return best
+
+
+def _version_from_cli(exe: Path) -> Optional[str]:
+    """`chrome --version` fallback (macOS/Linux; Windows GUI binary stays silent)."""
+    if IS_WIN:
+        return None
+    try:
+        out = subprocess.run([str(exe), "--version"], capture_output=True,
+                             text=True, timeout=4, check=False).stdout
+        m = re.search(r"(\d+\.\d+\.\d+\.\d+)", out or "")
+        return m.group(1) if m else None
+    except Exception:
+        return None
 
 
 def _ua_file(profile: Path) -> Path:
@@ -562,7 +624,13 @@ def _firefox_ua(profile: Path) -> Optional[str]:
         pass
     if not ver:
         return None
-    return (f"Mozilla/5.0 ({platform_token()}; rv:{ver}.0) "
+    if IS_WIN:
+        plat = "Windows NT 10.0; Win64; x64"
+    elif IS_MAC:
+        plat = "Macintosh; Intel Mac OS X 10.15"
+    else:
+        plat = "X11; Linux x86_64"
+    return (f"Mozilla/5.0 ({plat}; rv:{ver}.0) "
             f"Gecko/20100101 Firefox/{ver}.0")
 
 
@@ -749,7 +817,8 @@ def _read_cookies(store: Store, host: str) -> dict[str, str]:
                 continue
             try:
                 vals.setdefault(name, decrypt_cookie_value(
-                    h, enc, user_data_dir=store.user_data_dir))
+                    h, enc, user_data_dir=store.user_data_dir,
+                    service=_safe_storage_service(store)))
             except AppBoundEncrypted:
                 app_bound = True
             except Exception as exc:
@@ -792,10 +861,13 @@ def sniff(host: str = HOST) -> tuple[list[tuple[str, str, str, Optional[str]]], 
         if store.source == "browser-login":
             header = cdp_profile_cookie(login_profile_dir(), host)
             if header:
+                ua = (cdp_user_agent(login_profile_dir()) or
+                      load_profile_ua(login_profile_dir()) or default_user_agent())
+                save_profile_ua(login_profile_dir(), ua)
                 entry = {"source": store.source, "label": store.label,
                          "status": STATUS_OK,
                          "detail": "已登录 workbuddy.cn（浏览器调试会话）",
-                         "ua": load_profile_ua(login_profile_dir()) or default_user_agent()}
+                         "ua": ua}
                 candidates.append((store.source, store.label, header, entry["ua"]))
                 diagnostics.append(entry)
                 continue
@@ -931,6 +1003,20 @@ def _cdp_call(port: int, path: str, method: str, params: dict,
         ws.close()
 
 
+def cdp_user_agent(profile: Optional[Path] = None, timeout: float = 2.0) -> Optional[str]:
+    """The exact User-Agent reported by the running browser over DevTools."""
+    prof = Path(profile) if profile is not None else login_profile_dir()
+    ep = _devtools_endpoint(prof)
+    if ep is None:
+        return None
+    try:
+        res = _cdp_call(ep[0], ep[1], "Browser.getVersion", {}, timeout=timeout)
+        ua = res.get("userAgent") if isinstance(res, dict) else None
+        return ua if isinstance(ua, str) and ua else None
+    except Exception:
+        return None
+
+
 def _cdp_reachable(profile: Path, timeout: float = 0.6) -> bool:
     ep = _devtools_endpoint(profile)
     if ep is None:
@@ -1007,7 +1093,7 @@ def _probe_store(store: Store, host: str) -> tuple[dict, Optional[str]]:
         entry["status"] = STATUS_ERROR
         raw = str(exc)[:120]
         if "cookie decrypt failed" in raw and store.source == "browser-login":
-            entry["detail"] = "登录窗口未打开（重新打开登录窗口即可自动识别登录态）"
+            entry["detail"] = "登录窗口 Cookie 暂未落盘（窗口打开期间请保持窗口开启以自动识别）"
         elif "cookie decrypt failed" in raw:
             entry["detail"] = "Cookie 解密失败（新版浏览器加密格式）；可在登录窗口完成一次登录"
         else:
@@ -1023,20 +1109,28 @@ def login_profile_store() -> Optional[Store]:
     return Store("browser-login", "登录窗口", "chromium", db, lp)
 
 
-def sniff_login_profile(host: str = HOST) -> tuple[Optional[str], dict]:
+def sniff_login_profile(host: str = HOST, allow_db: bool = True) -> tuple[Optional[str], dict]:
     """Read the dedicated login-window profile only.
 
     While the login window is open the cookies come from Chrome itself over the
-    DevTools protocol (independent of the at-rest cookie encryption); once the
-    window is gone the profile's cookie DB is tried directly.
+    DevTools protocol (independent of the at-rest cookie encryption and without
+    Keychain prompts). ``allow_db=False`` skips the cookie-DB fallback entirely;
+    once the window is closed ``allow_db=True`` reads the flushed cookie DB.
     """
     lp = login_profile_dir()
     header = cdp_profile_cookie(lp, host)
     if header:
+        ua = (cdp_user_agent(lp) or load_profile_ua(lp) or default_user_agent())
+        save_profile_ua(lp, ua)
         return header, {"source": "browser-login", "label": "登录窗口",
                         "status": STATUS_OK,
                         "detail": "已登录 workbuddy.cn（浏览器调试会话）",
-                        "ua": load_profile_ua(lp) or default_user_agent()}
+                        "ua": ua}
+    if not allow_db:
+        return None, {"source": "browser-login", "label": "登录窗口",
+                      "status": STATUS_NO_SESSION,
+                      "detail": "登录窗口已打开，等待登录完成",
+                      "ua": load_profile_ua(lp)}
     store = login_profile_store()
     if store is None:
         return None, {"source": "browser-login", "label": "登录窗口",
@@ -1124,7 +1218,8 @@ def launch_login_browser(url: str = DEFAULT_LOGIN_URL,
     # Pin the User-Agent we will send later, so the session is bound to a UA
     # this bridge knows exactly (independent of version detection).
     major = None
-    version = _version_from_exe(exe) or _version_from_local_state(profile)
+    version = (_version_from_exe(exe) or _version_from_cli(exe)
+               or _version_from_local_state(profile))
     if version:
         major = version.split(".")[0]
     ua = chromium_ua(name, major)
@@ -1148,13 +1243,36 @@ def launch_login_browser(url: str = DEFAULT_LOGIN_URL,
     if IS_WIN:
         kwargs["creationflags"] = 0x00000008  # DETACHED_PROCESS
     proc = subprocess.Popen(args, **kwargs)
+    with _PROCS_LOCK:
+        _PROCS[int(proc.pid)] = proc
     return {"pid": proc.pid, "browser": name, "profile_dir": str(profile),
             "url": url, "ua": ua}
+
+
+def _managed_alive(pid: int) -> Optional[bool]:
+    """poll() a tracked Popen (reaping zombies); None if not tracked here."""
+    with _PROCS_LOCK:
+        proc = _PROCS.get(pid)
+    if proc is None:
+        return None
+    try:
+        poll = getattr(proc, "poll", None)
+        if callable(poll) and poll() is None:
+            return True
+    except Exception:
+        pass
+    with _PROCS_LOCK:
+        _PROCS.pop(pid, None)
+    return False
 
 
 def pid_alive(pid: Optional[int]) -> bool:
     if not pid:
         return False
+    pid = int(pid)
+    managed = _managed_alive(pid)
+    if managed is not None:
+        return managed
     try:
         if IS_WIN:
             import ctypes.wintypes as wt
@@ -1164,40 +1282,73 @@ def pid_alive(pid: Optional[int]) -> bool:
             k32.WaitForSingleObject.restype = wt.DWORD
             k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
             k32.CloseHandle.argtypes = [wt.HANDLE]
-            h = k32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+            h = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
             if not h:
                 return False
             try:
                 return k32.WaitForSingleObject(h, 0) == 0x102  # WAIT_TIMEOUT
             finally:
                 k32.CloseHandle(h)
-        os.kill(int(pid), 0)
+        os.kill(pid, 0)
+        # Reap an untracked child that exited without being waited on: zombies
+        # still answer os.kill(pid, 0) on POSIX.
+        if hasattr(os, "waitpid"):
+            try:
+                wpid, _ = os.waitpid(pid, os.WNOHANG)
+                if wpid == pid:
+                    return False
+            except ChildProcessError:
+                pass
+            except OSError:
+                pass
         return True
     except Exception:
         return False
 
 
 def close_browser(pid: Optional[int]) -> None:
-    """Terminate the dedicated login browser we launched."""
+    """Close the dedicated login browser cleanly (flush cookies, reap child)."""
     if not pid:
         return
+    proc = None
+    with _PROCS_LOCK:
+        proc = _PROCS.get(int(pid))
+    # CDP Browser.close asks Chrome to shut down gracefully so the cookie DB
+    # is flushed and unlocked; failures are expected as the socket goes away.
     try:
-        if IS_WIN:
-            import ctypes.wintypes as wt
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenProcess.restype = wt.HANDLE
-            k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
-            k32.TerminateProcess.restype = wt.BOOL
-            k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
-            k32.CloseHandle.argtypes = [wt.HANDLE]
-            h = k32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
-            if h:
-                try:
-                    k32.TerminateProcess(h, 0)
-                finally:
-                    k32.CloseHandle(h)
-        else:
-            import signal
-            os.kill(int(pid), signal.SIGTERM)
+        ep = _devtools_endpoint(login_profile_dir())
+        if ep is not None:
+            try:
+                _cdp_call(ep[0], ep[1], "Browser.close", {}, timeout=2.0)
+            except Exception:
+                pass
     except Exception:
         pass
+    if pid_alive(pid):
+        try:
+            if IS_WIN:
+                import ctypes.wintypes as wt
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.OpenProcess.restype = wt.HANDLE
+                k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+                k32.TerminateProcess.restype = wt.BOOL
+                k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+                k32.CloseHandle.argtypes = [wt.HANDLE]
+                h = k32.OpenProcess(0x0001, False, int(pid))  # PROCESS_TERMINATE
+                if h:
+                    try:
+                        k32.TerminateProcess(h, 0)
+                    finally:
+                        k32.CloseHandle(h)
+            else:
+                import signal
+                os.kill(int(pid), signal.SIGTERM)
+        except Exception:
+            pass
+    if proc is not None and callable(getattr(proc, "wait", None)):
+        try:
+            proc.wait(timeout=4.0)
+        except Exception:
+            pass
+    with _PROCS_LOCK:
+        _PROCS.pop(int(pid), None)

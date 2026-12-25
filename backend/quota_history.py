@@ -48,6 +48,7 @@ MAX_PAGES = 100
 CHUNK_DAYS = 31
 MAX_ROWS = 500000
 COOKIE_NAMES = ("session", "session_2")
+PROBE_TIMEOUT_S = 8.0
 
 
 class UsageAuthError(RuntimeError):
@@ -362,7 +363,7 @@ class UsageHistory:
         self._local_diag: list[dict] = []
         self._auto: dict = {"attempted_at": None, "source": None, "error": None}
         self._login: dict = {"state": "idle", "started_at": None, "browser": None,
-                             "error": None, "profile_dir": None, "url": None}
+                             "error": None, "profile_dir": None, "url": None, "pid": None}
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -611,10 +612,14 @@ class UsageHistory:
                 continue
         return out
 
-    def _caller_for(self, ua: Optional[str]):
-        """Bind ``ua`` to the default HTTP caller (injected test callers pass through)."""
-        if ua and self._caller is default_caller:
-            return lambda cookie, body: default_caller(cookie, body, ua=ua)
+    def _caller_for(self, ua: Optional[str], timeout: Optional[float] = None):
+        """Bind ``ua`` (and optional timeout) to the default HTTP caller.
+
+        Injected test callers pass through unchanged.
+        """
+        if self._caller is default_caller:
+            t = float(timeout) if timeout is not None else 20.0
+            return lambda cookie, body: default_caller(cookie, body, timeout=t, ua=ua)
         return self._caller
 
     def _probe_cookie(self, cookie: str, ua: Optional[str] = None) -> None:
@@ -622,7 +627,7 @@ class UsageHistory:
         end = cn_datetime(self._now())
         start = end.replace(hour=0, minute=0, second=0, microsecond=0)
         fetch_window(cookie, start, end, page_size=5, max_pages=1,
-                     caller=self._caller_for(ua))
+                     caller=self._caller_for(ua, timeout=PROBE_TIMEOUT_S))
 
     def _import_valid_local(self) -> Optional[tuple[str, str, Optional[str]]]:
         """Return (cookie, source, ua) for the first local session accepted by the API."""
@@ -1039,15 +1044,27 @@ class UsageHistory:
             return dict(self._login)
 
     def start_browser_login(self) -> dict:
-        """Open the dedicated login browser; watcher saves the session when detected."""
+        """Open the dedicated login browser; watcher saves the session when detected.
+
+        A ``waiting`` state whose browser process has already exited (user closed
+        the window, or Chrome crashed) never blocks opening a fresh window.
+        """
+        stale_pid = None
         with self._lock:
             if self._login.get("state") == "waiting":
-                return dict(self._login)
+                old_pid = self._login.get("pid")
+                started = float(self._login.get("started_at") or 0)
+                if ((old_pid and browser_cookies.pid_alive(old_pid)) or
+                        (not old_pid and self._now() - started < 20.0)):
+                    return dict(self._login)
+                stale_pid = old_pid
             self._login = {
                 "state": "waiting", "started_at": self._now(), "browser": None,
-                "error": None, "profile_dir": None,
+                "error": None, "profile_dir": None, "pid": None,
                 "url": browser_cookies.DEFAULT_LOGIN_URL,
             }
+        if stale_pid:
+            browser_cookies.close_browser(stale_pid)
         try:
             info = self._browser_launcher(browser_cookies.DEFAULT_LOGIN_URL)
         except Exception as exc:
@@ -1056,38 +1073,65 @@ class UsageHistory:
             return dict(self._login)
         with self._lock:
             self._login.update(browser=info.get("browser"),
-                               profile_dir=info.get("profile_dir"))
-        t = threading.Thread(target=self._login_watch, args=(info,),
+                               profile_dir=info.get("profile_dir"),
+                               pid=info.get("pid"), ua=info.get("ua"))
+        t = threading.Thread(target=self._login_watch, args=(info, self._login),
                              daemon=True, name="quota-login-watch")
         self._login_thread = t
         t.start()
         return self.login_state()
 
-    def _login_watch(self, info: dict) -> None:
+    def _login_watch(self, info: dict, login_ref: Optional[dict] = None) -> None:
+        if login_ref is None:
+            login_ref = self._login
         pid = info.get("pid")
         deadline = self._now() + self.login_timeout
+        grace_until = time.monotonic() + 3.0
+        profile = (Path(info["profile_dir"]) if info.get("profile_dir")
+                   else browser_cookies.login_profile_dir())
+        closed_checks = 0
         while self._now() < deadline and not self._stop.is_set():
-            time.sleep(1.5)
-            header, entry = browser_cookies.sniff_login_profile()
+            self._stop.wait(1.5)
+            if self._login is not login_ref:
+                # Superseded by a newer login attempt; do not touch its state.
+                return
+            # A Chrome launcher can exit right after handing the window to an
+            # already-running browser process; DevTools reachability is the
+            # authoritative signal that the login window is still alive.
+            cdp_ok = browser_cookies._cdp_reachable(profile, timeout=0.8)
+            alive = bool(browser_cookies.pid_alive(pid) or cdp_ok)
+            if not alive and time.monotonic() < grace_until:
+                continue
+            # While the window is open, only use CDP: reading the cookie DB on
+            # every poll triggers macOS Keychain prompts mid-login.
+            header, entry = browser_cookies.sniff_login_profile(allow_db=not alive)
             if not header:
-                if not browser_cookies.pid_alive(pid):
-                    # Window closed: give Chrome a moment to flush its cookie DB.
-                    time.sleep(1.2)
-                    header, entry = browser_cookies.sniff_login_profile()
+                if not alive:
+                    closed_checks += 1
+                    if closed_checks == 1:
+                        # Give Chrome a moment to flush its cookie DB on close.
+                        self._stop.wait(1.2)
+                        continue
+                    header, entry = browser_cookies.sniff_login_profile(allow_db=True)
                     if not header:
                         with self._lock:
-                            self._login.update(state="failed",
+                            self._login.update(state="failed", pid=pid,
                                                error="登录窗口已关闭，未检测到 workbuddy.cn 登录态")
                         return
                 else:
+                    closed_checks = 0
                     continue
+            else:
+                closed_checks = 0
             ua = (entry or {}).get("ua") or info.get("ua")
             try:
                 cookie = normalize_cookie(header)
                 self._probe_cookie(cookie, ua)
             except Exception as exc:
+                msg = (f"已读取 Cookie，上游校验暂未通过：{str(exc)[:90]}"
+                       if isinstance(exc, UsageAuthError) else str(exc)[:120])
                 with self._lock:
-                    self._login["detail"] = str(exc)[:120]
+                    self._login["detail"] = msg
                 continue
             self.save_auth(cookie, "browser", ua=ua)
             browser_cookies.close_browser(pid)

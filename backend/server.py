@@ -9,12 +9,13 @@ import json
 import os
 import threading
 import time
+import urllib.error
 import uuid
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qs
 
-from . import free_quota, quota, quota_history, streaming, translate, upstream
+from . import free_quota, models as models_mod, quota, quota_history, streaming, translate, upstream
 from .config import (DEFAULT_MODELS, EFFORTS, FRONTEND_DIR, GUI_BUILD,
                      MODELS_FILE, MODELS_SYNC_INTERVAL_S, UPSTREAM_URL)
 from .credentials import delete_api_key, load_api_key, mask_key, save_api_key
@@ -52,9 +53,12 @@ class Bridge:
         self.models_meta: dict = {"source": "none", "fetched_at": None, "error": None}
         self._catalogue_stop = threading.Event()
         self._catalogue_thread: Optional[threading.Thread] = None
+        self._models_provisional = not had_file
         self.refresh_upstream(force=True)
-        if not had_file and self.upstream_models:
-            self.save_models(list(self.upstream_models))
+        if not had_file and self.upstream_models and self.models_meta.get("source") == "account":
+            # Seed from the real account catalogue only; a product.json fallback
+            # must never become the persisted exposed list.
+            self.save_models(list(self.upstream_models), provisional=True)
         self._start_catalogue_loop()
 
     # ---- live upstream catalogue (dropdown source only) ------------------
@@ -86,19 +90,22 @@ class Bridge:
                 return
             self._models_disk_sig = sig
             if sig is None:
+                self._models_provisional = True
                 return
             loaded = load_models(self.models_file)
             if isinstance(loaded, list) and loaded:
                 self.models = loaded
+                self._models_provisional = False
                 self.models_rev += 1
                 write_registry(self.port, os.getpid(), [m["id"] for m in self.models])
                 log(f"models.json changed on disk: reloaded {len(loaded)} models")
 
-    def save_models(self, models: list[dict]) -> None:
+    def save_models(self, models: list[dict], provisional: bool = False) -> None:
         with self._models_lock:
             self.models = models
             persist_models(models, self.models_file)
             self._models_disk_sig = self._stat_models_file()
+            self._models_provisional = provisional
             self.models_rev += 1
             write_registry(self.port, os.getpid(), [m["id"] for m in models])
 
@@ -422,6 +429,7 @@ class Bridge:
                 "models_rev": self.models_rev,
                 "instance_id": self.instance_id,
                 "models_meta": self.models_meta,
+                "models_provisional": self._models_provisional,
             }, "application/json"
 
         if method == "GET" and p == "/api/upstream-models":
@@ -469,22 +477,46 @@ class Bridge:
             key = body.get("key", "")
             if not isinstance(key, str) or not key.strip():
                 return 400, api_error("key is required", "invalid_request_error", "missing_key"), "application/json"
-            masked = save_api_key(key)
-            log(f"API key saved: {masked}")
+            key = key.strip()
+            # Pre-validate against upstream BEFORE touching the saved key, so a
+            # typo or expired key never overwrites a working configuration.
             try:
-                cat = await asyncio.to_thread(self.refresh_upstream, True)
-                # Only upgrade the built-in placeholder (auto with no real_model);
-                # never overwrite a user-curated models.json.
-                cur_ids = [m.get("id") for m in self.models]
-                if (cur_ids == [m.get("id") for m in DEFAULT_MODELS] or
-                        self.models == DEFAULT_MODELS) and cat.get("models"):
-                    self.save_models(list(cat["models"]))
+                verified_models = await asyncio.to_thread(
+                    models_mod.verify_api_key, key, 10.0)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (401, 403):
+                    return 401, api_error(
+                        "API Key 无效或已过期（上游鉴权拒绝 401/403），未保存",
+                        "authentication_error", "invalid_api_key"), "application/json"
+                return 502, api_error(
+                    f"Key 校验失败：上游返回 HTTP {exc.code}，未保存",
+                    "api_error", "key_verify_failed"), "application/json"
             except Exception as exc:
-                log(f"model catalogue sync after key save failed: {exc}", "WARN")
-            return 200, {"ok": True, "masked": masked}, "application/json"
+                return 502, api_error(
+                    f"Key 校验网络请求失败：{str(exc)[:160]}，未保存",
+                    "api_error", "key_verify_failed"), "application/json"
+            masked = save_api_key(key)
+            models_mod.cache_account_models(verified_models or [], key)
+            log(f"API key verified and saved: {masked}")
+            cat = {"models": verified_models or [], "source": "account"}
+            with self._models_lock:
+                self.upstream_models = list(verified_models or [])
+                self.models_meta = {"source": "account", "fetched_at": time.time(), "error": None}
+                # Upgrade a provisional list (placeholder / auto-seed, never edited
+                # by the user) to the real account catalogue. Never overwrite a
+                # user-curated models.json.
+                provisional = self._models_provisional
+            if provisional and cat["models"]:
+                self.save_models(list(cat["models"]), provisional=False)
+            return 200, {"ok": True, "masked": masked, "verified": True,
+                         "models_synced": provisional and bool(cat["models"])}, "application/json"
 
         if method == "DELETE" and p == "/api/key":
             deleted = delete_api_key()
+            try:
+                await asyncio.to_thread(self.refresh_upstream, True)
+            except Exception as exc:
+                log(f"upstream refresh after key delete failed: {exc}", "WARN")
             env_key = os.environ.get("WORKBUDDY_API_KEY", "").strip()
             if not env_key:
                 reset_cache()

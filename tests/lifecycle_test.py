@@ -105,6 +105,15 @@ class ServerProc:
     def __init__(self, fresh: Path, py: str, port: int, env: dict):
         self.log_path = fresh / "state" / "server-test.log"
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        # Isolate home so the "new device" server never reads the developer's
+        # real browser profiles or triggers real Keychain prompts.
+        fake_home = fresh / "test-home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        env = dict(env)
+        if sys.platform == "win32":
+            env["USERPROFILE"] = str(fake_home)
+        else:
+            env["HOME"] = str(fake_home)
         self._log = open(self.log_path, "a")
         self.proc = subprocess.Popen(
             [py, "-u", "bridge.py", "--port", str(port), "--no-browser"],
@@ -254,15 +263,11 @@ def main() -> int:
         up = parse_json(raw) or {}
         report.check("GET /api/upstream-models", st == 200 and len(up.get("data", [])) > 0,
                      f"{len(up.get('data', []))} models")
-        if up.get("data"):
-            report.check("no on-disk upstream cache file on first run",
-                         not (fresh / "state" / "account-models.json").exists())
-            report.check("first run seeds exposed list from catalogue",
-                         len(cfg.get("models", [])) >= 1
-                         and (fresh / "models.json").exists(),
-                         f"{len(cfg.get('models', []))} models from {up.get('source')}")
-        else:
-            report.skip("first run seeds exposed list from catalogue", "no catalogue source on this machine")
+        report.check("no-key first run uses provisional list, never seeds models.json",
+                     cfg.get("models_provisional") is True
+                     and len(cfg.get("models", [])) >= 1
+                     and not (fresh / "models.json").exists(),
+                     f"{len(cfg.get('models', []))} provisional models, upstream source={up.get('source')}")
 
         st, raw, _ = http(opener, "GET", base + "/v1/models")
         vl = parse_json(raw) or {}
@@ -304,15 +309,19 @@ def main() -> int:
                      str(diag.get("overall")))
 
         st, raw, _ = http(opener, "POST", base + "/api/key", {"key": "sk-dummy-lifecycle"})
-        report.check("POST /api/key dummy", st == 200 and parse_json(raw).get("ok") is True)
+        bad_body = parse_json(raw) or {}
+        report.check("POST /api/key rejects unverified key",
+                     st == 401 and bad_body.get("error", {}).get("code") == "invalid_api_key",
+                     f"status={st} err={str(bad_body)[:140]}")
         st, raw, _ = http(opener, "GET", base + "/api/key-status")
         ks = parse_json(raw) or {}
-        report.check("key-status after save", ks.get("configured") is True
-                     and ks.get("source") == "state/api-key.txt", str(ks.get("masked")))
-        report.check("state/api-key.txt created", (fresh / "state" / "api-key.txt").exists())
+        report.check("rejected key never touches disk or status",
+                     ks.get("configured") is False
+                     and not (fresh / "state" / "api-key.txt").exists())
 
         st, raw, _ = http(opener, "DELETE", base + "/api/key")
-        report.check("DELETE /api/key", st == 200 and parse_json(raw).get("deleted") is True)
+        report.check("DELETE /api/key when nothing saved", st == 200
+                     and parse_json(raw).get("deleted") is False)
         st, raw, _ = http(opener, "GET", base + "/api/key-status")
         report.check("key-status after delete", parse_json(raw).get("configured") is False)
 
@@ -336,14 +345,29 @@ def main() -> int:
 
             # Simulate the user pasting the key in the GUI.
             st, raw, _ = http(opener, "POST", base + "/api/key", {"key": real_key})
-            report.check("paste key via API", st == 200 and parse_json(raw).get("ok") is True)
+            key_res = parse_json(raw) or {}
+            report.check("paste verified key via API",
+                         st == 200 and key_res.get("ok") is True
+                         and key_res.get("verified") is True,
+                         f"status={st} body={str(key_res)[:120]}")
             st, raw, _ = http(opener, "GET", base + "/api/key-status")
             report.check("key-status shows file source", parse_json(raw).get("source") == "state/api-key.txt")
 
-            # Saving the key refreshes the live upstream dropdown without
-            # touching an already-curated exposed models.json.
+            # Saving a verified key upgrades the provisional list to the real
+            # account catalogue (and never leaves product.json junk behind).
             st, raw, _ = http(opener, "GET", base + "/api/config")
             cfg = parse_json(raw) or {}
+            report.check("verified key upgrades provisional models list",
+                         cfg.get("models_provisional") is False
+                         and (fresh / "models.json").exists()
+                         and len(cfg.get("models", [])) > 1,
+                         f"{len(cfg.get('models', []))} exposed models, provisional={cfg.get('models_provisional')}")
+
+            # A subsequent bad key must not overwrite the working key on disk.
+            st, raw, _ = http(opener, "POST", base + "/api/key", {"key": "sk-bad-replacement-key"})
+            still_good = (fresh / "state" / "api-key.txt").read_text(encoding="utf-8").strip() == real_key
+            report.check("invalid replacement key rejected without overwriting",
+                         st == 401 and still_good, f"status={st} key_preserved={still_good}")
             st, raw, _ = http(opener, "GET", base + "/api/upstream-models?refresh=1")
             up2 = parse_json(raw) or {}
             if up2.get("source") == "account":
@@ -503,6 +527,13 @@ def main() -> int:
             report.check("saved /v1/models unaffected by upstream refresh",
                          st == 200 and [m["id"] for m in vl3.get("data", [])] == ["ds-custom"],
                          f"{len(vl3.get('data', []))} models")
+            # Re-saving a key after manual curation must not clobber the user's list.
+            st, raw, _ = http(opener, "POST", base + "/api/key", {"key": real_key})
+            st2, raw2, _ = http(opener, "GET", base + "/v1/models")
+            vl4 = parse_json(raw2) or {}
+            report.check("re-saving key preserves user-curated exposed list",
+                         st == 200 and (parse_json(raw) or {}).get("models_synced") is False
+                         and [m["id"] for m in vl4.get("data", [])] == ["ds-custom"])
             st, raw, _ = http(opener, "POST", base + "/api/models", {"models": cfg.get("models", [])})
 
             st, raw, _ = http(opener, "GET", base + "/stats")
