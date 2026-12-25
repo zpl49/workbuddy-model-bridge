@@ -17,5 +17,4 @@ exec "$PY" bridge.py \
   --port "${WORKBUDDY_BRIDGE_PORT:-15723}" \
   --timeout "${WORKBUDDY_BRIDGE_TIMEOUT:-300}" \
   --retries "${WORKBUDDY_BRIDGE_RETRIES:-2}" \
-  --models-file "$DIR/models.json" \
   "$@"

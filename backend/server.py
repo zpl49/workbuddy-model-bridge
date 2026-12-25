@@ -7,6 +7,7 @@ to this bridge through the OpenAI Responses API.
 import asyncio
 import json
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -14,11 +15,12 @@ from typing import Any, Optional
 from urllib.parse import parse_qs
 
 from . import free_quota, quota, quota_history, streaming, translate, upstream
-from .config import EFFORTS, FRONTEND_DIR, GUI_BUILD, MODELS_FILE, UPSTREAM_URL
+from .config import (DEFAULT_MODELS, EFFORTS, FRONTEND_DIR, GUI_BUILD,
+                     MODELS_FILE, MODELS_SYNC_INTERVAL_S, UPSTREAM_URL)
 from .credentials import delete_api_key, load_api_key, mask_key, save_api_key
 from .diagnose import run_diagnose
-from .models import (load_models, models_are_unconfigured, save_models,
-                     seed_models_file, upstream_catalogue)
+from .models import (load_models, reset_cache, save_models as persist_models,
+                     upstream_catalogue)
 from .protocol import SSEEncoder, api_error, chat_usage, response_base, response_usage
 from .registry import write_registry
 from .stats import RequestRecord, Stats, apply_upstream
@@ -31,22 +33,96 @@ class Bridge:
     def __init__(self, args):
         self.args = args
         self.started_at = int(time.time())
+        self.instance_id = uuid.uuid4().hex[:12]
         self.stats = Stats()
         self.quota_history = quota_history.UsageHistory()
         self.quota = quota.QuotaTracker(history=self.quota_history)
         self.free_quota = free_quota.FreeQuotaTracker()
-        self.models_file = Path(args.models_file) if args.models_file else MODELS_FILE
-        self.models = load_models(self.models_file)
-        # Fresh device: no models.json yet (it is gitignored). Seed it from the
-        # account catalogue / product.json so /v1/models is usable immediately.
-        try:
-            seeded = seed_models_file(self.models_file)
-            if seeded:
-                self.models = seeded
-        except Exception as exc:
-            log(f"model seeding failed: {exc}", "WARN")
         self.port = args.port
         self.base_url = f"http://127.0.0.1:{args.port}/v1"
+        self._models_lock = threading.RLock()
+        # Exposed list: user-configured (models.json), never overwritten by
+        # background upstream refreshes.
+        self.models_file = Path(getattr(args, "models_file", None) or MODELS_FILE)
+        had_file = self.models_file.exists()
+        self.models: list[dict] = load_models(self.models_file)
+        self.models_rev = 1
+        self._models_disk_sig = self._stat_models_file()
+        self.upstream_models: list[dict] = []
+        self.models_meta: dict = {"source": "none", "fetched_at": None, "error": None}
+        self._catalogue_stop = threading.Event()
+        self._catalogue_thread: Optional[threading.Thread] = None
+        self.refresh_upstream(force=True)
+        if not had_file and self.upstream_models:
+            self.save_models(list(self.upstream_models))
+        self._start_catalogue_loop()
+
+    # ---- live upstream catalogue (dropdown source only) ------------------
+
+    def refresh_upstream(self, force: bool = False) -> dict:
+        """Sync the live upstream catalogue into memory for the GUI dropdown."""
+        cat = upstream_catalogue(refresh=force)
+        with self._models_lock:
+            self.upstream_models = cat.get("models") or []
+            self.models_meta = {
+                "source": cat.get("source"),
+                "fetched_at": cat.get("fetched_at"),
+                "error": cat.get("error"),
+            }
+        return cat
+
+    def _stat_models_file(self):
+        try:
+            st = self.models_file.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def sync_models_from_disk(self) -> None:
+        """Pick up external edits to models.json made outside the HTTP API."""
+        with self._models_lock:
+            sig = self._stat_models_file()
+            if sig == self._models_disk_sig:
+                return
+            self._models_disk_sig = sig
+            if sig is None:
+                return
+            loaded = load_models(self.models_file)
+            if isinstance(loaded, list) and loaded:
+                self.models = loaded
+                self.models_rev += 1
+                write_registry(self.port, os.getpid(), [m["id"] for m in self.models])
+                log(f"models.json changed on disk: reloaded {len(loaded)} models")
+
+    def save_models(self, models: list[dict]) -> None:
+        with self._models_lock:
+            self.models = models
+            persist_models(models, self.models_file)
+            self._models_disk_sig = self._stat_models_file()
+            self.models_rev += 1
+            write_registry(self.port, os.getpid(), [m["id"] for m in models])
+
+    def models_state(self) -> dict:
+        return {"models": self.models, "models_rev": self.models_rev,
+                "instance_id": self.instance_id}
+
+    def _start_catalogue_loop(self) -> None:
+        if self._catalogue_thread and self._catalogue_thread.is_alive():
+            return
+        self._catalogue_stop.clear()
+        self._catalogue_thread = threading.Thread(
+            target=self._catalogue_loop, name="model-catalogue-sync", daemon=True)
+        self._catalogue_thread.start()
+
+    def _catalogue_loop(self) -> None:
+        while not self._catalogue_stop.wait(max(1.0, MODELS_SYNC_INTERVAL_S)):
+            try:
+                self.refresh_upstream()
+            except Exception as exc:
+                log(f"model catalogue sync failed: {exc}", "WARN")
+
+    def stop_catalogue_loop(self) -> None:
+        self._catalogue_stop.set()
 
     # ---- helpers -------------------------------------------------------
 
@@ -64,11 +140,6 @@ class Bridge:
                 return real if real not in (None, "", "auto") else first.get("id")
             return "default"
         return requested
-
-    def save_models(self, models: list[dict]) -> None:
-        self.models = models
-        save_models(models, self.models_file)
-        write_registry(self.port, os.getpid(), [m["id"] for m in models])
 
     def _quota_snapshot(self, range_key: str) -> dict:
         snap = self.quota.snapshot(range_key)
@@ -183,6 +254,7 @@ class Bridge:
             key, _ = load_api_key()
             return 200, {
                 "status": "ok",
+                "instance_id": self.instance_id,
                 "service": "workbuddy-model-bridge",
                 "mode": "upstream",
                 "pid": os.getpid(),
@@ -330,6 +402,7 @@ class Bridge:
             return 200, js, "application/javascript; charset=utf-8"
 
         if method == "GET" and p == "/api/config":
+            self.sync_models_from_disk()
             return 200, {
                 "base_url": self.base_url,
                 "endpoints": {
@@ -341,11 +414,14 @@ class Bridge:
                 "upstream": UPSTREAM_URL,
                 "efforts": list(EFFORTS),
                 "models": self.models,
+                "models_rev": self.models_rev,
+                "instance_id": self.instance_id,
+                "models_meta": self.models_meta,
             }, "application/json"
 
         if method == "GET" and p == "/api/upstream-models":
             refresh = (query.get("refresh") or ["0"])[0] in ("1", "true", "yes")
-            cat = upstream_catalogue(refresh=refresh)
+            cat = self.refresh_upstream(force=refresh)
             return 200, {
                 "object": "list", "data": cat["models"], "source": cat["source"],
                 "fetched_at": cat["fetched_at"], "error": cat["error"],
@@ -353,11 +429,28 @@ class Bridge:
 
         if method == "POST" and p == "/api/models":
             models = body.get("models")
-            if not isinstance(models, list):
-                return 400, api_error("models must be an array", "invalid_request_error", "invalid_type"), "application/json"
-            self.save_models(models)
+            if not isinstance(models, list) or not models:
+                return 400, api_error("models must be a non-empty array", "invalid_request_error", "invalid_type"), "application/json"
+            for m in models:
+                if not isinstance(m, dict) or not str(m.get("id") or "").strip():
+                    return 400, api_error("every model needs an id", "invalid_request_error", "invalid_type"), "application/json"
+            self.sync_models_from_disk()
+            with self._models_lock:
+                inst = body.get("instance_id")
+                base_rev = body.get("base_rev")
+                conflict = None
+                if inst and inst != self.instance_id:
+                    conflict = "service restarted; models were changed elsewhere"
+                elif base_rev is not None and base_rev != self.models_rev:
+                    conflict = "models changed since this page loaded"
+                if conflict:
+                    payload = api_error(conflict, "invalid_request_error", "model_conflict")
+                    payload.update(self.models_state())
+                    payload["conflict"] = True
+                    return 409, payload, "application/json"
+                self.save_models(models)
             log(f"models updated: {[m.get('id') for m in models]}")
-            return 200, {"ok": True, "models": self.models}, "application/json"
+            return 200, {"ok": True, **self.models_state()}, "application/json"
 
         if method == "GET" and p == "/api/key-status":
             key, source = load_api_key()
@@ -373,24 +466,24 @@ class Bridge:
                 return 400, api_error("key is required", "invalid_request_error", "missing_key"), "application/json"
             masked = save_api_key(key)
             log(f"API key saved: {masked}")
-            # If the exposed list is still the unconfigured fallback (or the
-            # product.json seed), upgrade it to the account catalogue now that
-            # a key is available.
-            if models_are_unconfigured(self.models, self.models_file):
-                try:
-                    seeded = await asyncio.to_thread(
-                        seed_models_file, self.models_file, True)
-                    if seeded:
-                        self.models = seeded
-                        write_registry(self.port, os.getpid(),
-                                       [m["id"] for m in self.models])
-                except Exception as exc:
-                    log(f"model re-seed after key save failed: {exc}", "WARN")
+            try:
+                cat = await asyncio.to_thread(self.refresh_upstream, True)
+                # Only upgrade the built-in placeholder (auto with no real_model);
+                # never overwrite a user-curated models.json.
+                cur_ids = [m.get("id") for m in self.models]
+                if (cur_ids == [m.get("id") for m in DEFAULT_MODELS] or
+                        self.models == DEFAULT_MODELS) and cat.get("models"):
+                    self.save_models(list(cat["models"]))
+            except Exception as exc:
+                log(f"model catalogue sync after key save failed: {exc}", "WARN")
             return 200, {"ok": True, "masked": masked}, "application/json"
 
         if method == "DELETE" and p == "/api/key":
             deleted = delete_api_key()
             env_key = os.environ.get("WORKBUDDY_API_KEY", "").strip()
+            if not env_key:
+                reset_cache()
+                self.refresh_upstream(force=True)
             log("API key deleted")
             return 200, {
                 "ok": True,
@@ -402,6 +495,7 @@ class Bridge:
             return 200, await run_diagnose(self.models), "application/json"
 
         if method == "GET" and p in ("/v1/models", "/models"):
+            self.sync_models_from_disk()
             return 200, {
                 "object": "list",
                 "data": [{

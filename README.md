@@ -26,9 +26,9 @@ Without it, WorkBuddy models remain usable only inside the WorkBuddy app; Codex 
 
 - **Bundled Python 3.13.12** (`runtime/python/`, trimmed to ~27 MB): no system Python dependency, no global packages, standard library only. Copy the whole directory to another machine and run it directly.
 - **All state stays inside the project** under `state/`: port registry, API key, usage statistics, logs. Nothing is written to `~/.cc-switch/` or any global location.
-- **Git tracking scope**: `/runtime/` (platform-specific local runtime), `/state/` (API key and statistics), and `/models.json` (local model configuration) are excluded by `.gitignore`. On a fresh clone the launchers resolve Python automatically: `WORKBUDDY_PYTHON` -> project `runtime/` -> WorkBuddy's bundled Python (`~/.workbuddy/binaries/python`) -> WorkBuddy app vendor Python (`resources/vendor/python`, including versioned Windows installs on any fixed drive) -> common absolute paths -> `PATH`. No Python on `PATH` is required, and every candidate is validated (exists + Python 3.10+) so stale WorkBuddy update leftovers are skipped.
-- **Fresh-clone first run**: when `models.json` is missing, the bridge seeds it on startup from the best available catalogue (account API if a key is configured, cached account list, else installed `product.json`) so `/v1/models` is usable immediately. Saving the first API key in the GUI upgrades an unconfigured or product.json-seeded list to the account catalogue automatically. Hy4 free quota is probed on startup, so a new device needs no manual configuration beyond pasting the key (and, for account history, one browser login when no local web session exists).
-- **Model catalogue**: the GUI dropdown is populated from the WorkBuddy account catalogue (`GET /v2/enterprises/personal/models`, same API key as chat). It lists the models actually enabled for the account, in the curated order of WorkBuddy's `cli` agent (20 models on a standard account: `auto`, `hy4std`, `hy4flash`, `hy4flash-free`, `deepseek-v4.1-flash`, `glm-5.4`, `kimi-k3.1-pro`, ...). Media-only models (image/video tags), disabled models and legacy/alias ids (`default*`, `completion-*`, `*-lkeap`, `*-volc`, `*-taiji`) are filtered out. The response is cached in `state/account-models.json` for 6 hours (keyed to the API key fingerprint); a stale cache is still used when the live call fails, and the installed `product.json` is only a last-resort fallback. `models.json` remains the exposed model list that clients see on `/v1/models`, editable in the GUI or by hand; manually configured models work even when no catalogue is available.
+- **Git tracking scope**: `/runtime/` (platform-specific local runtime), `/state/` (API key and statistics), and `/models.json` (your exposed model list) are excluded by `.gitignore`. On a fresh clone the launchers resolve Python automatically: `WORKBUDDY_PYTHON` -> project `runtime/` -> WorkBuddy's bundled Python (`~/.workbuddy/binaries/python`) -> WorkBuddy app vendor Python (`resources/vendor/python`, including versioned Windows installs on any fixed drive) -> common absolute paths -> `PATH`. No Python on `PATH` is required, and every candidate is validated (exists + Python 3.10+) so stale WorkBuddy update leftovers are skipped.
+- **Fresh-clone first run**: on first start without `models.json`, the exposed list is seeded from the live catalogue so `/v1/models` works immediately; afterwards your saved `models.json` is authoritative and is never overwritten by background refreshes. Hy4 free quota is probed on startup, so a new device needs no manual configuration beyond pasting the key (and, for account history, one browser login when no local web session exists).
+- **Model catalogue vs exposed list**: the GUI dropdown (`/api/upstream-models`) is the WorkBuddy account catalogue (`GET /v2/enterprises/personal/models`, same API key as chat), held only in an in-memory snapshot (default 20s TTL, refreshed by a background thread, the GUI's 20s dropdown poll, the Refresh button, or `?refresh=1`) — **no on-disk `account-models.json` cache**, so newly enabled models appear without cache delay. Media-only models, disabled models and legacy/alias ids (`default*`, `completion-*`, `*-lkeap`, `*-volc`, `*-taiji`) are filtered out. The installed `product.json` is only a last-resort fallback. From the dropdown you **加入** (or **全部加入**) models into your exposed list, edit display name / model id / upstream model / context window, and click **保存**: that writes `models.json` and updates `/v1/models` and the port registry immediately. Unsaved rows are protected from the 30s config poll (`MODELS_DIRTY`).
 
 ## Prerequisites (one-time)
 
@@ -52,7 +52,7 @@ workbuddy-model-bridge/
 │   ├── translate.py   Responses/Chat request, tool and usage translation
 │   ├── streaming.py   Responses SSE and Chat SSE emitters, threaded pump
 │   ├── protocol.py    Response shapes, usage formats, SSE encoder
-│   ├── models.py      models.json + account model catalogue (cached, product.json fallback)
+│   ├── models.py      models.json exposed list + live account dropdown (in-memory TTL, product.json fallback)
 │   ├── credentials.py API key storage
 │   ├── stats.py       Request records and persisted statistics
 │   ├── quota.py       Account credit balance tracker + chart series builder
@@ -70,7 +70,7 @@ workbuddy-model-bridge/
 ├── tests/             Cross-platform unit tests + lifecycle test
 │   ├── test_platform.py
 │   └── lifecycle_test.py
-├── models.json        Exposed model configuration
+├── models.json        Your exposed model list (edited in GUI, written on save)
 ├── launch.command     One-click launcher (macOS)
 ├── launch.bat         One-click launcher (Windows)
 ├── bootstrap.sh       Shared POSIX Python discovery (no PATH Python required)
@@ -82,12 +82,12 @@ workbuddy-model-bridge/
 
 | OS | Launch | Python | Model catalogue |
 |---|---|---|---|
-| macOS | Double-click `launch.command` or run `./start.sh` | Project `runtime/`, WorkBuddy bundled Python, `WORKBUDDY_PYTHON`, system paths, or `PATH` | Account API (cached in `state/account-models.json`, `product.json` fallback) |
-| Linux | `./start.sh` | Project `runtime/`, WorkBuddy bundled Python (`~/.workbuddy/binaries/python`), `WORKBUDDY_PYTHON`, system paths, or `PATH` | Account API (cached), `WORKBUDDY_PRODUCT_JSON` fallback, or manual `models.json` |
-| Windows | Double-click `launch.bat` | Project `runtime\python\`, WorkBuddy bundled Python, `WORKBUDDY_PYTHON`, WorkBuddy app `resources\vendor\python` (any fixed drive, validated), `py -3`, or `PATH` | Account API (cached), WorkBuddy install `product.json` fallback, or manual `models.json` |
+| macOS | Double-click `launch.command` or run `./start.sh` | Project `runtime/`, WorkBuddy bundled Python, `WORKBUDDY_PYTHON`, system paths, or `PATH` | Live account API (in-memory snapshot, `product.json` fallback) |
+| Linux | `./start.sh` | Project `runtime/`, WorkBuddy bundled Python (`~/.workbuddy/binaries/python`), `WORKBUDDY_PYTHON`, system paths, or `PATH` | Live account API (in-memory snapshot), `WORKBUDDY_PRODUCT_JSON` fallback |
+| Windows | Double-click `launch.bat` | Project `runtime\python\`, WorkBuddy bundled Python, `WORKBUDDY_PYTHON`, WorkBuddy app `resources\vendor\python` (any fixed drive, validated), `py -3`, or `PATH` | Live account API (in-memory snapshot), WorkBuddy install `product.json` fallback |
 
 - Platform differences are built in: WorkBuddy install discovery switches by OS; launchers verify Python 3.10+ and the script syntax; browsers open via `open` / `start` / `xdg-open`.
-- Environment overrides: `WORKBUDDY_API_KEY`, `WORKBUDDY_UPSTREAM_URL`, `WORKBUDDY_ACCOUNT_MODELS_URL`, `WORKBUDDY_BRIDGE_ACCOUNT_MODELS`, `WORKBUDDY_ACCOUNT_MODELS_TTL_S`, `WORKBUDDY_PRODUCT_JSON`, `WORKBUDDY_PYTHON`, `WORKBUDDY_BRIDGE_PORT`, `WORKBUDDY_BRIDGE_TIMEOUT`, `WORKBUDDY_BRIDGE_RETRIES`.
+- Environment overrides: `WORKBUDDY_API_KEY`, `WORKBUDDY_UPSTREAM_URL`, `WORKBUDDY_ACCOUNT_MODELS_URL`, `WORKBUDDY_MODELS_SYNC_INTERVAL`, `WORKBUDDY_MODELS_TIMEOUT`, `WORKBUDDY_PRODUCT_JSON`, `WORKBUDDY_PYTHON`, `WORKBUDDY_BRIDGE_PORT`, `WORKBUDDY_BRIDGE_TIMEOUT`, `WORKBUDDY_BRIDGE_RETRIES`.
 
 ## Tests
 
@@ -96,7 +96,7 @@ python tests/test_platform.py            # Cross-platform unit tests (no network
 python tests/lifecycle_test.py           # Fresh-device lifecycle test (uses real upstream)
 ```
 
-`lifecycle_test.py` simulates a fresh clone (copies the project excluding `state/`, `models.json`, `runtime/`), starts it, and verifies: unconfigured start -> first-run `models.json` auto-seed -> key entry via the admin API -> upgrade to the account catalogue -> self-check -> real Responses streaming (including a tool call) -> non-streaming Responses -> Chat Completions stream and non-stream -> statistics -> port drift -> cleanup. Phase B reads the key from `WORKBUDDY_API_KEY` or the project's `state/api-key.txt`; it is skipped when neither is available.
+`lifecycle_test.py` simulates a fresh clone (copies the project excluding `state/`, `models.json`, `runtime/`), starts it, and verifies: unconfigured start -> first-run seed of `models.json` without an on-disk account cache -> key entry via the admin API -> live upstream dropdown refresh without clobbering saved models -> self-check -> real Responses streaming (including a tool call) -> non-streaming Responses -> Chat Completions stream and non-stream -> `POST /api/models` round-trip surviving an upstream refresh -> statistics -> port drift -> cleanup. Phase B reads the key from `WORKBUDDY_API_KEY` or the project's `state/api-key.txt`; it is skipped when neither is available.
 
 ## Launch
 
@@ -118,7 +118,7 @@ Add a new provider:
 | Base URL | `http://127.0.0.1:15723/v1` (read `state/bridge.json` when ports drift) |
 | Protocol | `responses` (Codex) or `chat_completions` |
 | API Key | Any non-empty string (the bridge does not validate client keys; it authenticates upstream with `state/api-key.txt`) |
-| Model list | See `models.json`, or fetch from `GET /v1/models` |
+| Model list | Your configured exposed models (`models.json`), fetched from `GET /v1/models` |
 
 Codex keeps its own agent capabilities (shell tool, apply_patch, approvals, plans, compaction) because it talks to `/v1/responses` exactly as it would to a real provider.
 
@@ -128,8 +128,8 @@ Codex keeps its own agent capabilities (shell tool, apply_patch, approvals, plan
 |---|---|---|
 | GET | `/` | **Admin GUI** (opens automatically at launch unless `--no-browser`) |
 | GET | `/api/config` | Current configuration: base URL, endpoints, upstream URL, exposed models, effort levels |
-| GET | `/api/upstream-models` | Account model catalogue for the GUI dropdown (`data` + `source`: `account`, `account-cache`, `product.json`; add `?refresh=1` to bypass the fresh cache) |
-| POST | `/api/models` | Save model configuration to `models.json`, effective immediately |
+| GET | `/api/upstream-models` | Live account catalogue for the GUI dropdown (`data` + `source`: `account`, `account-cache`, `product.json`; `?refresh=1` forces a live fetch, in-memory only) |
+| POST | `/api/models` | Save your exposed model list to `models.json`, effective immediately on `/v1/models` and chat model resolution |
 | GET | `/health` | Health check, upstream URL, key status, current statistics |
 | GET | `/v1/models` | Exposed model list with context window and capability flags |
 | POST | `/v1/chat/completions` | OpenAI Chat Completions compatible (stream and non-stream) |
@@ -172,7 +172,7 @@ Codex keeps its own agent capabilities (shell tool, apply_patch, approvals, plan
 | `max_output_tokens`, `temperature`, `top_p` | `max_tokens`, `temperature`, `top_p` |
 | `input` string | Single `user` message |
 
-`/v1/chat/completions` requests are forwarded as standard Chat payloads (messages, tools, tool_choice, sampling fields, `reasoning_effort`) with the model resolved through `models.json`; `stream` is always enabled toward upstream and aggregated when the client asks for a single JSON response.
+`/v1/chat/completions` requests are forwarded as standard Chat payloads (messages, tools, tool_choice, sampling fields, `reasoning_effort`) with the model resolved against the live upstream catalogue; `stream` is always enabled toward upstream and aggregated when the client asks for a single JSON response.
 
 ### Responses stream events
 
@@ -226,7 +226,7 @@ Two extra safeguards keep affinity across common gaps:
 
 Each upstream request logs `route=session|account|none`; a gateway-issued route change logs `upstream route switched` (or `assigned`), which makes cache-miss causes visible in `state/bridge.log`.
 
-Every upstream request also logs `prefix=new|same+N|diff@N|sys_changed|tools_changed`, the structural relation to the previous payload of the same session. A low-cache request whose `prefix` is `same+N` cannot be explained by a prompt change and points at gateway-side cache routing; `diff@N`, `sys_changed` or `tools_changed` names the prompt position that invalidated the prefix.
+Every upstream request also logs `prefix=new|same+N|diff@N|sys_changed|tools_changed`, the structural relation to the previous payload of the same session. A low-cache request whose `prefix` is `same+N` cannot be explained by a prompt change and points at gateway-side cache routing; `diff@N`, `sys_changed` or `tools_changed` names the prompt position that invalidated the prefix. When the tools list changes, the line adds names-only diff fields (`tools_count=A->B`, `tools_added=name1,name2`, `tools_removed=...`, `tools_modified=...`, `tools_reordered=N`, capped to 8 names with `,+K` for the rest) plus `msg_prefix=N` (leading identical messages, including the system slot) — tool schema/description text is hashed but never logged. This lets a cache collapse (e.g. 200↔212 tools across Codex sessions with 12 plugins + MCP) be traced to the exact tool names that appeared or disappeared.
 
 **Conversation header requirement (Hy4 family)**: `hy4flash-free`, `hy4flash` and `hy4std` only populate and read their prompt cache when the upstream request carries `X-Conversation-ID` or `X-Session-ID` (WorkBuddy's own CLI always sends both). Without them, even a byte-identical repeated prefix returns `prompt_cache_hit_tokens=0` and `original_credit` charges the full prompt, quickly exhausting the independent free quota of `hy4flash-free` and falling through to paid billing. The bridge derives a stable, header-safe UUID from its per-conversation `session_key` (from `prompt_cache_key` / `x-codex-session-id` / `user`) and sends it as both `X-Conversation-ID` and `X-Session-ID`. With the header, a repeated 18k-token prefix drops from `prompt_cache_hit_tokens=0, original_credit=0.33` to `18240` cached tokens and `original_credit=0.01`. Free-model quota state (`quota.percent`, `reset_at`, `shared_models`) is also surfaced as `free_quota` in `/stats` and as a GUI tile.
 
@@ -297,21 +297,11 @@ This affects only the system message text forwarded upstream; Codex still receiv
 
 ## Model configuration
 
-Edit `models.json` to add or remove models without code changes:
+The dropdown above the model table is always live from your WorkBuddy account catalogue (in-memory 20s TTL, no on-disk cache). Pick a model and click **加入**, or click **全部加入** to add every upstream model in one step. Then edit **显示名**, **模型 ID** (the id exposed to clients), **上游模型** (`real_model`, what is sent upstream), and **上下文** as needed, and click **保存** to write `models.json` and update `/v1/models` immediately. **刷新** forces a fresh upstream catalogue pull; it only updates the dropdown, never overwrites your saved rows.
 
-```json
-{
-  "name": "Deepseek-V4.1-Flash",
-  "id": "deepseek-v4.1-flash",
-  "real_model": "deepseek-v4.1-flash",
-  "context_window": 600000,
-  "capabilities": ["chat", "tools", "reasoning"]
-}
-```
-
-- `id`: the model name exposed to clients.
+- `id`: the model name exposed to clients (`/v1/models`).
 - `real_model`: the model name sent upstream. When empty or `auto`, the exposed `id` is used.
-- A request for `auto` resolves to the first configured model.
+- A request for `auto` resolves to the first model in your saved list; unknown model ids are passed through to upstream as-is.
 
 ## Known limitations
 

@@ -1,24 +1,30 @@
-"""Model catalogue: exposed models (models.json) and upstream discovery.
+"""Model catalogue: live upstream dropdown + user-curated exposed list.
 
-The authoritative upstream list is the WorkBuddy account catalogue returned by
-``GET /v2/enterprises/personal/models`` (same API key as chat). Only models
-enabled for the account show up, including the curated list of the ``cli``
-agent that WorkBuddy itself uses for coding tools. The response is cached in
-``state/account-models.json``. The static ``product.json`` shipped with the
-desktop app is only a last-resort fallback; legacy/alias ids are dropped.
+Two separate concerns:
+
+* Upstream catalogue (GUI dropdown / ``/api/upstream-models``): always comes
+  from ``GET /v2/enterprises/personal/models`` with the API key as chat, held
+  only in a short-lived in-memory snapshot (default 20s). No on-disk account
+  cache file ever delays newly enabled models.
+* Exposed model list (``/v1/models`` and chat resolution): the models the user
+  has added and saved in the GUI, persisted in ``models.json``. A background
+  upstream refresh never overwrites this list.
+
+The static ``product.json`` shipped with the desktop app is only a last-resort
+fallback when the live catalogue API is unreachable and no snapshot exists.
 """
 import hashlib
 import json
 import os
 import re
+import threading
 import time
 import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
-from .config import (ACCOUNT_MODELS_FILE, ACCOUNT_MODELS_TTL_S,
-                     ACCOUNT_MODELS_URL, DEFAULT_MODELS, MODELS_FILE,
-                     product_json_candidates)
+from .config import (ACCOUNT_MODELS_URL, DEFAULT_MODELS, MODELS_FETCH_TIMEOUT_S,
+                     MODELS_FILE, MODELS_SYNC_INTERVAL_S, product_json_candidates)
 from .credentials import load_api_key
 from .util import log
 
@@ -30,6 +36,11 @@ _MEDIA_TAGS = ("text-to-image", "image-to-image", "text-to-video",
 # `completion-*`, and provider-specific backend variants.
 _LEGACY_RE = re.compile(r"^default($|-)|^completion-|-(lkeap|volc|taiji)$")
 _NOISE = ("image", "video", "kling", "completion", "codewise")
+
+# In-memory snapshot only (never written to disk).
+_CACHE: dict = {"models": None, "fetched_at": None, "key": None, "source": None, "error": None}
+_LOCK = threading.RLock()
+_FETCH_LOCK = threading.Lock()
 
 
 def load_models(path: Optional[Path] = None) -> list[dict]:
@@ -50,14 +61,14 @@ def save_models(models: list[dict], path: Optional[Path] = None) -> None:
     tmp.replace(p)
 
 
-def product_config_path() -> Optional[Path]:
-    env = os.environ.get("WORKBUDDY_PRODUCT_JSON")
-    if env and Path(env).exists():
-        return Path(env)
-    for candidate in product_json_candidates():
-        if candidate.exists():
-            return candidate
-    return None
+def _key_fingerprint(api_key: str) -> str:
+    return hashlib.sha256((api_key or "").encode()).hexdigest()[:12]
+
+
+def reset_cache() -> None:
+    """Drop the in-memory snapshot (tests / key rotation)."""
+    with _LOCK:
+        _CACHE.update(models=None, fetched_at=None, key=None, source=None, error=None)
 
 
 def _is_chat_model(model_id: str) -> bool:
@@ -67,10 +78,6 @@ def _is_chat_model(model_id: str) -> bool:
 
 def _is_legacy_id(model_id: str) -> bool:
     return bool(_LEGACY_RE.search(model_id or ""))
-
-
-def _key_fingerprint(api_key: str) -> str:
-    return hashlib.sha256((api_key or "").encode()).hexdigest()[:12]
 
 
 def _entry_from_account(m: dict) -> Optional[dict]:
@@ -141,7 +148,7 @@ def _normalize_account_catalogue(payload) -> list[dict]:
     return ordered
 
 
-def _fetch_account_models(api_key: str, timeout: float = 10.0) -> list[dict]:
+def _fetch_account_models(api_key: str, timeout: float = MODELS_FETCH_TIMEOUT_S) -> list[dict]:
     req = urllib.request.Request(ACCOUNT_MODELS_URL, headers={
         "Authorization": f"Bearer {api_key}",
         "Accept": "application/json",
@@ -152,29 +159,14 @@ def _fetch_account_models(api_key: str, timeout: float = 10.0) -> list[dict]:
     return _normalize_account_catalogue(payload)
 
 
-def _read_cache() -> Optional[dict]:
-    try:
-        if not ACCOUNT_MODELS_FILE.exists():
-            return None
-        data = json.loads(ACCOUNT_MODELS_FILE.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not isinstance(data.get("models"), list) or not data["models"]:
-            return None
-        return data
-    except Exception as exc:
-        log(f"account models cache unreadable: {exc}", "WARN")
-        return None
-
-
-def _write_cache(models: list[dict], key_fp: str, now: float) -> None:
-    try:
-        ACCOUNT_MODELS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = ACCOUNT_MODELS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({
-            "fetched_at": now, "key": key_fp, "models": models,
-        }, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(ACCOUNT_MODELS_FILE)
-    except Exception as exc:
-        log(f"account models cache write failed: {exc}", "WARN")
+def product_config_path() -> Optional[Path]:
+    env = os.environ.get("WORKBUDDY_PRODUCT_JSON")
+    if env and Path(env).exists():
+        return Path(env)
+    for candidate in product_json_candidates():
+        if candidate.exists():
+            return candidate
+    return None
 
 
 def _product_json_models() -> list[dict]:
@@ -211,99 +203,74 @@ def _product_json_models() -> list[dict]:
     return out
 
 
+def _snapshot() -> dict:
+    with _LOCK:
+        return dict(_CACHE)
+
+
+def _store(models: list[dict], fp: str, now: float, source: str, error: Optional[str]) -> None:
+    with _LOCK:
+        _CACHE.update(models=models, fetched_at=now, key=fp, source=source, error=error)
+
+
 def upstream_catalogue(api_key: Optional[str] = None, refresh: bool = False,
                        fetcher: Optional[Callable[[str], list[dict]]] = None,
                        now: Optional[float] = None) -> dict:
-    """Resolve the upstream model catalogue and report where it came from.
+    """Resolve the live upstream catalogue from an in-memory snapshot only.
 
-    Order: fresh account cache -> live account endpoint -> stale account cache
-    (same key only, when the live call failed) -> filtered product.json.
+    A snapshot older than ``MODELS_SYNC_INTERVAL_S`` (default 20s) is refreshed
+    on the next call; ``refresh=True`` forces a live call immediately. While a
+    refresh is in flight, callers get the existing snapshot with zero blocking.
     """
     now = time.time() if now is None else now
     if api_key is None:
         api_key, _ = load_api_key()
     fp = _key_fingerprint(api_key) if api_key else ""
-    cache = _read_cache()
-    same_key = bool(cache and api_key and cache.get("key") == fp)
-    if cache and same_key and not refresh:
-        age = now - float(cache.get("fetched_at") or 0)
-        if 0 <= age < ACCOUNT_MODELS_TTL_S:
-            return {"models": cache["models"], "source": "account-cache",
-                    "fetched_at": cache.get("fetched_at"), "error": None}
-    error = None
-    if api_key:
-        try:
-            got = (fetcher or _fetch_account_models)(api_key)
-            if got:
-                _write_cache(got, fp, now)
-                log(f"upstream models from account: {len(got)}")
-                return {"models": got, "source": "account",
-                        "fetched_at": now, "error": None}
-            error = "account model list is empty"
-        except Exception as exc:
-            error = str(exc)
-        log(f"account model list failed: {error}", "WARN")
-    if cache and same_key:
-        return {"models": cache["models"], "source": "account-cache",
-                "fetched_at": cache.get("fetched_at"), "error": error}
+    snap = _snapshot()
+    same_key = bool(snap.get("models") and fp and snap.get("key") == fp)
+    age = (now - float(snap.get("fetched_at") or 0)) if snap.get("fetched_at") is not None else None
+    fresh = same_key and age is not None and 0 <= age < MODELS_SYNC_INTERVAL_S
+    if fresh and not refresh:
+        return {"models": snap["models"], "source": snap["source"],
+                "fetched_at": snap["fetched_at"], "error": None}
+
+    fetch = fetcher or _fetch_account_models
+    if not _FETCH_LOCK.acquire(blocking=False):
+        # Another thread is refreshing; never block /v1/models or /api/config.
+        if same_key:
+            return {"models": snap["models"], "source": snap["source"],
+                    "fetched_at": snap["fetched_at"], "error": None}
+        _FETCH_LOCK.acquire()
+    try:
+        if api_key:
+            try:
+                got = fetch(api_key)
+                if got:
+                    _store(got, fp, now, "account", None)
+                    log(f"upstream models from account: {len(got)}")
+                    return {"models": got, "source": "account",
+                            "fetched_at": now, "error": None}
+                error = "account model list is empty"
+            except Exception as exc:
+                error = str(exc)
+            log(f"account model list failed: {error}", "WARN")
+        else:
+            error = "no API key"
+    finally:
+        _FETCH_LOCK.release()
+
+    snap = _snapshot()
+    if snap.get("models") and fp and snap.get("key") == fp:
+        return {"models": snap["models"], "source": "account-cache",
+                "fetched_at": snap.get("fetched_at"), "error": error}
     fallback = _product_json_models()
     if fallback:
+        _store(fallback, fp, now, "product.json", error)
         log(f"upstream models from product.json fallback: {len(fallback)}", "WARN")
         return {"models": fallback, "source": "product.json",
-                "fetched_at": None, "error": error}
-    if not error:
-        error = "no API key and no product.json" if not api_key else "no model source"
+                "fetched_at": now, "error": error}
     log(f"no upstream model source available: {error}", "ERROR")
     return {"models": [], "source": "none", "fetched_at": None, "error": error}
-
-
-def product_json_model_ids() -> list[str]:
-    """Ids of the static product.json fallback catalogue (empty when absent)."""
-    return [m["id"] for m in _product_json_models()]
-
-
-def needs_seed(models: list[dict], path: Path) -> bool:
-    """True when models.json has never been written or only holds the fallback."""
-    if not Path(path).exists() or not models:
-        return True
-    # The built-in DEFAULT_MODELS fallback is a single `auto` entry without a
-    # concrete upstream model.
-    return (len(models) == 1 and models[0].get("id") == "auto"
-            and not models[0].get("real_model"))
-
-
-def models_are_unconfigured(models: list[dict], path: Path) -> bool:
-    """True when the exposed list was never curated (missing, fallback, or
-    still exactly the product.json fallback seeded on first launch)."""
-    if needs_seed(models, path):
-        return True
-    try:
-        prod = product_json_model_ids()
-    except Exception:
-        prod = []
-    return bool(prod) and [m.get("id") for m in models] == prod
-
-
-def seed_models_file(path: Path, force: bool = False,
-                     catalogue: Optional[dict] = None) -> Optional[list[dict]]:
-    """First-run convenience: create models.json from the best catalogue.
-
-    Order comes from ``upstream_catalogue``: account API (when an API key is
-    configured), cached account list, then the installed product.json. Returns
-    the written entries, or None when nothing was seeded.
-    """
-    path = Path(path)
-    current = load_models(path)
-    if not force and not needs_seed(current, path):
-        return None
-    cat = catalogue if catalogue is not None else upstream_catalogue()
-    entries = [m for m in (cat.get("models") or [])
-               if isinstance(m, dict) and m.get("id")]
-    if not entries:
-        return None
-    save_models(entries, path)
-    log(f"models.json seeded from {cat.get('source')}: {len(entries)} models")
-    return entries
 
 
 def upstream_models(api_key: Optional[str] = None, refresh: bool = False) -> list[dict]:

@@ -107,8 +107,7 @@ class ServerProc:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log = open(self.log_path, "a")
         self.proc = subprocess.Popen(
-            [py, "-u", "bridge.py", "--port", str(port),
-             "--models-file", "models.json", "--no-browser"],
+            [py, "-u", "bridge.py", "--port", str(port), "--no-browser"],
             cwd=str(fresh), env=env, stdout=self._log, stderr=subprocess.STDOUT)
 
     def stop(self) -> None:
@@ -233,7 +232,7 @@ def main() -> int:
         report.check("GET / 200", status == 200)
         report.check("html has no unreplaced build token", "__GUI_BUILD__" not in html)
         report.check("html references app.js", "app.js" in html)
-        report.check("html exposes add-row control", "addRow()" in html)
+        report.check("html exposes live model refresh control", "loadUpstream(true)" in html)
         st, raw, _ = http(opener, "GET", f"{base}/app.js")
         js = raw.decode(errors="replace")
         report.check("frontend assets expose usage tabs and ttft",
@@ -256,13 +255,14 @@ def main() -> int:
         report.check("GET /api/upstream-models", st == 200 and len(up.get("data", [])) > 0,
                      f"{len(up.get('data', []))} models")
         if up.get("data"):
-            seeded = parse_json((fresh / "models.json").read_bytes()) if (fresh / "models.json").exists() else None
-            seeded_ids = [m.get("id") for m in (seeded or {}).get("models", [])]
-            report.check("first run seeds models.json from catalogue",
-                         bool(seeded_ids) and len(seeded_ids) >= len(up.get("data", [])),
-                         f"{len(seeded_ids)} seeded from {up.get('source')}")
+            report.check("no on-disk upstream cache file on first run",
+                         not (fresh / "state" / "account-models.json").exists())
+            report.check("first run seeds exposed list from catalogue",
+                         len(cfg.get("models", [])) >= 1
+                         and (fresh / "models.json").exists(),
+                         f"{len(cfg.get('models', []))} models from {up.get('source')}")
         else:
-            report.skip("first run seeds models.json from catalogue", "no catalogue source on this machine")
+            report.skip("first run seeds exposed list from catalogue", "no catalogue source on this machine")
 
         st, raw, _ = http(opener, "GET", base + "/v1/models")
         vl = parse_json(raw) or {}
@@ -340,20 +340,20 @@ def main() -> int:
             st, raw, _ = http(opener, "GET", base + "/api/key-status")
             report.check("key-status shows file source", parse_json(raw).get("source") == "state/api-key.txt")
 
-            # Saving the first key must upgrade an unconfigured model list to
-            # the account catalogue without any manual GUI step.
+            # Saving the key refreshes the live upstream dropdown without
+            # touching an already-curated exposed models.json.
             st, raw, _ = http(opener, "GET", base + "/api/config")
             cfg = parse_json(raw) or {}
             st, raw, _ = http(opener, "GET", base + "/api/upstream-models?refresh=1")
             up2 = parse_json(raw) or {}
             if up2.get("source") == "account":
-                got_ids = [m["id"] for m in cfg.get("models", [])]
-                want_ids = [m["id"] for m in up2.get("data", [])]
-                report.check("key save seeds models.json from account catalogue",
-                             got_ids == want_ids and len(got_ids) > 1,
-                             f"{len(got_ids)} models, first={got_ids[:3]}")
+                report.check("key save refreshes live upstream catalogue",
+                             len(up2.get("data", [])) > 1,
+                             f"{len(up2.get('data', []))} upstream models, first={[m['id'] for m in up2.get('data', [])][:3]}")
+                report.check("no on-disk upstream cache file after key save",
+                             not (fresh / "state" / "account-models.json").exists())
             else:
-                report.skip("key save seeds models.json from account catalogue",
+                report.skip("key save refreshes live upstream catalogue",
                             f"catalogue source={up2.get('source')}")
 
             st, raw, _ = http(opener, "POST", base + "/api/diagnose", timeout=120)
@@ -490,9 +490,20 @@ def main() -> int:
                          and bool(data_lines) and bool(last_chunk.get("usage")),
                          f"chunks={len(data_lines)}")
 
-            # models round-trip
-            st, raw, _ = http(opener, "POST", base + "/api/models", {"models": cfg.get("models", [])})
+            # User model config round-trip, surviving an upstream refresh.
+            custom_models = [{"name": "DS", "id": "ds-custom",
+                              "real_model": "deepseek-v4.1-flash",
+                              "context_window": 512000,
+                              "capabilities": ["chat", "tools", "reasoning"]}]
+            st, raw, _ = http(opener, "POST", base + "/api/models", {"models": custom_models})
             report.check("POST /api/models round-trip", st == 200 and parse_json(raw).get("ok") is True)
+            st, raw, _ = http(opener, "GET", base + "/api/upstream-models?refresh=1")
+            st, raw, _ = http(opener, "GET", base + "/v1/models")
+            vl3 = parse_json(raw) or {}
+            report.check("saved /v1/models unaffected by upstream refresh",
+                         st == 200 and [m["id"] for m in vl3.get("data", [])] == ["ds-custom"],
+                         f"{len(vl3.get('data', []))} models")
+            st, raw, _ = http(opener, "POST", base + "/api/models", {"models": cfg.get("models", [])})
 
             st, raw, _ = http(opener, "GET", base + "/stats")
             stats = parse_json(raw) or {}

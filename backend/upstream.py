@@ -186,11 +186,35 @@ def store_route_cookie(api_key: str, session_key: str,
 
 
 _sig_lock = threading.Lock()
-_last_sig: dict[str, tuple[str, str, list[str]]] = {}
+_last_sig: dict[str, tuple[str, str, list[str], list[tuple[str, str]]]] = {}
 _MAX_SIG_SESSIONS = 64
 
 
-def _payload_sig(payload: dict) -> tuple[str, str, list[str]]:
+def _tool_fingerprints(payload: dict) -> list[tuple[str, str]]:
+    """(name, short-schema-hash) per tool, in payload order.
+
+    Only names and short hashes are retained for cache-miss diagnostics; tool
+    schema/description text is hashed and never logged.
+    """
+    out: list[tuple[str, str]] = []
+    tools = payload.get("tools")
+    if not isinstance(tools, list):
+        return out
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "?")
+        digest = hashlib.sha256(
+            json.dumps(t, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:8]
+        out.append((name, digest))
+    return out
+
+
+def _payload_sig(payload: dict) -> tuple[str, str, list[str], list[tuple[str, str]]]:
     """Cheap structural fingerprint of an upstream Chat payload (for cache-miss triage)."""
     msgs = payload.get("messages") or []
     # Only the leading hoisted system prompt counts as the fixed prefix; any
@@ -203,7 +227,44 @@ def _payload_sig(payload: dict) -> tuple[str, str, list[str]]:
                                         ensure_ascii=False).encode("utf-8")).hexdigest()[:8]
     msg_h = [hashlib.sha256(json.dumps(m, sort_keys=True, ensure_ascii=False)
                             .encode("utf-8")).hexdigest()[:12] for m in msgs]
-    return sys_h, tools_h, msg_h
+    return sys_h, tools_h, msg_h, _tool_fingerprints(payload)
+
+
+def _safe_tool_names(names: list[str], limit: int = 8) -> str:
+    """Sanitized, length-capped tool-name list for log fields."""
+    clean = [re.sub(r"[^A-Za-z0-9_.:@+/=-]", "?", str(n))[:32] for n in names]
+    text = ",".join(clean[:limit])
+    if len(clean) > limit:
+        text += ",+%d" % (len(clean) - limit)
+    return text
+
+
+def _tools_change_detail(prev: list[tuple[str, str]],
+                         cur: list[tuple[str, str]]) -> str:
+    """Names-only summary of how the tools list changed (no schema text)."""
+    p_map: dict[str, str] = {}
+    for n, h in prev:
+        p_map.setdefault(n, h)
+    c_map: dict[str, str] = {}
+    for n, h in cur:
+        c_map.setdefault(n, h)
+    fields = [f"tools_count={len(prev)}->{len(cur)}"]
+    added = [n for n in c_map if n not in p_map]
+    removed = [n for n in p_map if n not in c_map]
+    modified = [n for n in c_map if n in p_map and c_map[n] != p_map[n]]
+    if added:
+        fields.append("tools_added=" + _safe_tool_names(added))
+    if removed:
+        fields.append("tools_removed=" + _safe_tool_names(removed))
+    if modified:
+        fields.append("tools_modified=" + _safe_tool_names(modified))
+    prev_order = [n for n, _ in prev]
+    cur_order = [n for n, _ in cur]
+    if not added and not removed and sorted(prev_order) == sorted(cur_order) \
+            and prev_order != cur_order:
+        moved = sum(1 for a, b in zip(prev_order, cur_order) if a != b)
+        fields.append(f"tools_reordered={moved}")
+    return " ".join(fields)
 
 
 def conversation_id(session_key: str) -> str:
@@ -224,6 +285,12 @@ def _prefix_annotation(payload: dict, session_key: str) -> str:
     diff@N   system and tools match, message history diverges at index N
     sys_changed / tools_changed  the fixed prefix itself changed
     new      first request seen for this session
+
+    ``tools_changed`` appends names-only diff fields (``tools_count=A->B``,
+    ``tools_added=...``, ``tools_removed=...``, ``tools_modified=...``,
+    ``tools_reordered=N``) and ``msg_prefix=N`` (leading identical messages,
+    including the system slot) so a cache collapse can be traced to the exact
+    tool names without logging any schema text.
     """
     sig = _payload_sig(payload)
     key = session_key or "default"
@@ -236,16 +303,17 @@ def _prefix_annotation(payload: dict, session_key: str) -> str:
                     _last_sig.pop(stale, None)
     if prev is None:
         return "new"
-    p_sys, p_tools, p_msgs = prev
+    p_sys, p_tools, p_msgs, p_tool_fp = prev
     if sig[0] != p_sys:
         return "sys_changed"
-    if sig[1] != p_tools:
-        return "tools_changed"
     shared = 0
     for a, b in zip(p_msgs, sig[2]):
         if a != b:
             break
         shared += 1
+    if sig[1] != p_tools:
+        return "tools_changed " + _tools_change_detail(p_tool_fp, sig[3]) \
+            + f" msg_prefix={shared}"
     if shared == len(p_msgs):
         return f"same+{len(sig[2]) - len(p_msgs)}"
     return f"diff@{shared}"
@@ -328,8 +396,13 @@ class UpstreamStream:
             f"prefix={prefix}")
         self.conn = conn
         self.resp = None
+        self._state_lock = threading.Lock()
+        self._reading = False
+        self._closed = False
+        self._sock = None
         try:
             conn.request("POST", path, body=body, headers=headers)
+            self._sock = getattr(conn, "sock", None)
             resp = conn.getresponse()
         except socket.timeout as exc:
             self.close()
@@ -374,19 +447,37 @@ class UpstreamStream:
             else:
                 log(f"upstream route assigned route={stored[:8]}")
 
+    def _get_lock(self) -> threading.Lock:
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._state_lock = lock
+        return lock
+
     def __iter__(self) -> Iterator[dict]:
         saw_done = False
+        lock = self._get_lock()
+        resp = getattr(self, "resp", None)
         try:
-            assert self.resp is not None
+            if resp is None:
+                raise UpstreamError("upstream stream is not open", 502,
+                                    "server_error", "upstream_unreachable")
             while True:
+                with lock:
+                    if getattr(self, "_closed", False):
+                        break
+                    self._reading = True
                 try:
-                    line = self.resp.readline()
+                    line = resp.readline()
                 except socket.timeout as exc:
                     raise UpstreamError(f"upstream stream timed out: {exc}", 504,
                                         "server_error", "upstream_timeout") from exc
                 except (OSError, ValueError, http.client.HTTPException) as exc:
                     raise UpstreamError(f"upstream stream interrupted: {exc}", 502,
                                         "server_error", "upstream_unreachable") from exc
+                finally:
+                    with lock:
+                        self._reading = False
                 if not line:
                     break
                 text = line.decode("utf-8", "replace").strip()
@@ -415,14 +506,54 @@ class UpstreamStream:
                     502, "server_error", "upstream_truncated")
         finally:
             self.close()
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
 
     def close(self) -> None:
-        resp, self.resp = self.resp, None
-        try:
-            if resp is not None:
+        """Close the stream safely from any thread.
+
+        ``pump_stream`` closes the stream from the event-loop thread to abort a
+        client-disconnected request while the worker thread may be blocked in
+        ``resp.readline()``. Closing a chunked ``HTTPResponse`` from another
+        thread sets ``resp.fp`` to None underneath ``io.BufferedReader.peek``
+        (``NoneType.peek`` / ``NoneType.readline``). When a read is in flight
+        only the socket is shut down to wake it; the reader thread finishes and
+        closes the response itself.
+        """
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            resp, self.resp = getattr(self, "resp", None), None
+            try:
+                if resp is not None:
+                    resp.close()
+            except Exception:
+                pass
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            return
+        with lock:
+            self._closed = True
+            resp, self.resp = getattr(self, "resp", None), None
+            reading = bool(getattr(self, "_reading", False))
+            sock = getattr(self, "_sock", None)
+        if resp is not None:
+            if reading:
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except (OSError, ValueError):
+                        pass
+                # The reader thread closes resp and conn once its read returns.
+                return
+            try:
                 resp.close()
-        except Exception:
-            pass
+            except Exception:
+                pass
         try:
             self.conn.close()
         except Exception:

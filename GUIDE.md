@@ -29,10 +29,10 @@ cd /Users/frank/Work/workbuddy-model-bridge
 . ./bootstrap.sh && find_python "$PWD" && "$PY" -V
 # Expected: a Python 3.10+ path (prefers runtime/, then WorkBuddy bundled Python)
 
-# Model catalogue comes from the WorkBuddy account API once an API key is set
-# (cached in state/account-models.json); product.json is only a fallback
+# Model catalogue is synced live from the WorkBuddy account API once an API key is set
+# (in-memory snapshot only; product.json is the last-resort fallback)
 ls "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/product.json" 2>/dev/null \
-  || echo "product.json not found (fallback only; account API and manual models.json still work)"
+  || echo "product.json not found (fallback only; live account API still works)"
 ```
 
 Python resolution order: `WORKBUDDY_PYTHON` -> project `runtime/python/` -> WorkBuddy bundled Python (`~/.workbuddy/binaries/python/versions/*`) -> common absolute locations -> `PATH`. A fresh clone works on a machine where `python3` is not on `PATH`, as long as WorkBuddy has been launched once or `runtime/` is present.
@@ -90,7 +90,7 @@ The admin GUI opens automatically after startup. If it does not, open the GUI UR
 - **Connection info**: Base URL, Chat/Responses endpoints, default client API key (`local-bridge`), protocol, and the upstream model endpoint, each with one-click copy for CC Switch.
 - **Credentials**: paste and save the WorkBuddy API Key to `state/api-key.txt` (mode 600); show/hide; delete/unbind. If the key comes from an environment variable, the GUI warns that the environment variable still takes precedence.
 - **End-to-end self-check**: checks API key -> model source -> current exposed model -> real upstream call. All green means the bridge is equivalent to a working API provider.
-- **Models**: pick a model from the WorkBuddy account catalogue (fetched with your API key, cached for 6 hours; refreshed on demand with the Refresh button), add it, edit the exposed ID / upstream model / context window, and save to `models.json` with immediate effect. The dropdown shows the curated model list of WorkBuddy's `cli` agent (balanced quality/speed entry `auto`, `hy4flash`/`hy4flash-free`, `hy4std`, `deepseek-v4.1-flash`, `glm-5.4`, `kimi-k3.1-pro`, and so on); image/video-only models and legacy aliases such as `default-1.x` are never listed. Only the configured models in `models.json` are exposed to clients; there are no hidden built-in defaults beyond a fallback `auto` entry when `models.json` is missing.
+- **Models**: pick from the live WorkBuddy account catalogue dropdown (in-memory 20s TTL, refreshed automatically and via **刷新** — no on-disk account cache, so newly enabled models appear without delay), click **加入** (or **全部加入**), edit display name / model ID / upstream model / context window, and click **保存** to write `models.json` and update `/v1/models` immediately. The dropdown follows the curated `cli` agent list (`auto`, `hy4std`, `hy4.1-flash`, `deepseek-v4.1-flash`, `kimi-k3.2-flash`, `glm-5.4`, `kimi-k3.1-pro`, ...); image/video-only models and legacy aliases such as `default-1.x` are never listed. Your saved `models.json` is never overwritten by background refreshes, and unsaved edits are protected from the 30s config poll.
 - **Account quota, usage & logs (one card)**: the first tile shows `当前余额` and `Hy4 免费额度` (remaining) side by side in one rectangle; the quota chart, the merged `用量统计` section and the log tabs all share the time-range selector and the same 5-second refresh tick. The `用量统计` section has two tabs (the selected tab is remembered in localStorage): `账户数据` shows the synced account ledger (account tiles, `账户模型用量` table with requests/credits/share/average/last use, and `账户请求明细` with search/pagination/details); `本地记录` shows the bridge's own archive (local tiles, `模型用量` table and the `请求日志` described below). `Hy4 免费额度` is persisted in `state/free-quota.json` and refreshed by every real `hy4flash-free` response; a minimal 1-token probe runs only when no sample exists yet, right after `reset_at` (quota window rollover) or on manual refresh, so it does not clutter the account request history with periodic probe rows. The tile shows the remaining percentage, reset time and last update time even on an idle bridge. The request log has an internal scrollbar with 20-row pagination at the bottom, a `显示列` multi-select dropdown to choose which columns to show (including real cache hit rate, cache miss and original credit) (choice saved in browser localStorage), status filter, search, and expandable row details (request id, upstream model, effort, endpoint/streaming, finish reason, latency, time to first token, credits, cache reads, reasoning tokens, upstream request id, error).
 
 The Base URL shown in the GUI updates automatically when the port drifts. Saving an API key triggers the self-check automatically.
@@ -134,7 +134,7 @@ Open CC Switch and add a new Codex provider:
 | Base URL | `http://127.0.0.1:15723/v1` (use `state/bridge.json` if the port drifts) |
 | API Key | Any non-empty string such as `local-bridge` (not validated by the bridge; upstream uses the key saved in the GUI) |
 | Protocol | `responses` (for Codex) or `chat_completions` |
-| Model list | `deepseek-v4.1-flash` and whatever else is configured in `models.json`; or fetch from `GET /v1/models` |
+| Model list | Your saved exposed models from `models.json`; fetch from `GET /v1/models` |
 
 **Note**: add a new provider only; do not modify existing providers.
 
@@ -239,8 +239,8 @@ Ctrl-C
 
 ### Change the model list
 
-- **GUI (recommended)**: choose a model from the WorkBuddy account catalogue dropdown (`/api/upstream-models`), add it, edit fields, save. Effective immediately and written to `models.json`.
-- **Manual**: edit `models.json` and restart the service.
+- **GUI (recommended)**: pick a model from the live account dropdown, click **加入** (or **全部加入** for the whole catalogue), edit fields, click **保存**. Written to `models.json` and effective immediately on `/v1/models`. Click **刷新** to pull a fresh upstream catalogue into the dropdown; this never overwrites your saved rows.
+- **Manual**: edit `models.json` and restart the service (or save from the GUI).
 
 ```json
 {"name": "Display Name", "id": "public-name", "real_model": "upstream-model-id",
@@ -276,7 +276,7 @@ If the log shows `upstream prompt filter hit; retrying with neutralized system p
 | Port unreachable | The port drifted | Read `state/bridge.json` for the current port |
 | `web_search` tool has no effect | Built-in Responses tools have no Chat Completions equivalent | Use Codex shell/network tools instead; web search is skipped by design |
 | Tool call works in Codex but file changes fail | Sandbox policy (for example macOS `sandbox-exec`) blocked the command | Adjust Codex sandbox/approval settings, not the bridge |
-| Empty model dropdown | API key not configured and no cached catalogue / `product.json` fallback | Configure the API key in Credentials, check the note under the dropdown for the failure reason, or edit `models.json` manually |
+| Empty model dropdown | API key not configured and no `product.json` fallback | Configure the API key in Credentials, then click **刷新** in the 模型 card; check `srcnote` for the failure reason |
 | Cache hit rate is 0% for Hy4 models | Upstream requires `X-Conversation-ID` / `X-Session-ID` to enable Hy4 prompt caching; the first request of a new conversation also warms the cache with 0 hits | Keep `prompt_cache_key` / session id stable per conversation so the bridge sends the same conversation header; watch the `Hy4 免费额度` tile in the merged card |
 | Non-stream request feels slow | Upstream is stream-only; bridge aggregates before replying | Use `stream: true` for incremental output |
 
@@ -292,18 +292,17 @@ WORKBUDDY_BRIDGE_RETRIES=4 ./start.sh
 
 ## Migrating to a new machine
 
-A fresh `git clone` (no `state/`, no `models.json`, no `runtime/`) is a supported deployment; no manual fix-up step is needed:
+A fresh `git clone` (no `state/`, no `runtime/`) is a supported deployment; no manual fix-up step is needed:
 
-1. Clone/copy the repo. `state/`, `models.json` and `runtime/` are gitignored and recreated automatically.
+1. Clone/copy the repo. `state/` and `runtime/` are gitignored and recreated automatically; there is no `models.json`.
 2. Run `./launch.command` (macOS), `./start.sh` (Linux), or `launch.bat` (Windows). Python 3.10+ is resolved automatically and every candidate is validated before use: `WORKBUDDY_PYTHON` -> project `runtime/` -> WorkBuddy bundled Python (`~/.workbuddy/binaries/python`) -> WorkBuddy app vendor Python (`resources/vendor/python`, including versioned Windows installs on any fixed drive) -> system paths -> `PATH`. Stale update leftovers such as `versions/.5.13.1.gc-deleting` are skipped.
-3. First launch seeds `models.json` automatically: from the installed `product.json` when no API key exists yet, or from the WorkBuddy account catalogue when `WORKBUDDY_API_KEY` is set. Pasting the first key in the GUI upgrades an unconfigured/product-seeded list to the account catalogue immediately (no "add model" step).
-4. Paste the WorkBuddy API Key in the GUI (or copy `state/api-key.txt`).
-5. Account history sync needs a workbuddy.cn web session: the bridge auto-detects the local login state (WorkBuddy app / Chrome / Edge / Firefox). If the machine has none, click `后台登录态 · 自动` -> `打开浏览器登录（一次）`; after that the full history backfills automatically.
-6. `Hy4 免费额度` is probed automatically on startup (1-token request to `hy4flash-free`), so it is populated without sending any traffic through the bridge.
-7. Re-configure the provider base URL in CC Switch if the port differs (`state/bridge.json`).
-8. WorkBuddy desktop app is optional: without it, `models.json` is seeded from the account catalogue after the key is saved, and the quota card still works from the API key.
+3. Paste the WorkBuddy API Key in the GUI (or copy `state/api-key.txt`, or set `WORKBUDDY_API_KEY`). The dropdown pulls the full account catalogue live; add models (or click 全部加入) and click 保存 — or edit and save `models.json` directly.
+4. Account history sync needs a workbuddy.cn web session: the bridge auto-detects the local login state (WorkBuddy app / Chrome / Edge / Firefox). If the machine has none, click `后台登录态 · 自动` -> `打开浏览器登录（一次）`; after that the full history backfills automatically.
+5. `Hy4 免费额度` is probed automatically on startup (1-token request to `hy4flash-free`), so it is populated without sending any traffic through the bridge.
+6. Re-configure the provider base URL in CC Switch if the port differs (`state/bridge.json`); refresh the model list there to pick up all live models.
+7. WorkBuddy desktop app is optional: without it, the live account catalogue still syncs after the key is saved, and the quota card still works from the API key.
 
-Verification: `python tests/lifecycle_test.py` copies the project like a fresh clone (excluding `state/`, `models.json`, `runtime/`), starts it, pastes the key, checks model seeding, runs real Responses/Chat calls and port drift.
+Verification: `python tests/lifecycle_test.py` copies the project like a fresh clone (excluding `state/`, `runtime/`), starts it, pastes the key, checks live model sync, runs real Responses/Chat calls and port drift.
 
 ---
 

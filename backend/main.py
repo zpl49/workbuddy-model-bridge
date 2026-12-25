@@ -84,6 +84,7 @@ async def main() -> None:
         registry_task.cancel()
         bridge.quota.stop()
         bridge.free_quota.stop()
+        bridge.stop_catalogue_loop()
         server.close()
 
     loop = asyncio.get_running_loop()
@@ -100,3 +101,4 @@ async def main() -> None:
             registry_task.cancel()
             bridge.quota.stop()
             bridge.free_quota.stop()
+            bridge.stop_catalogue_loop()

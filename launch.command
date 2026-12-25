@@ -33,7 +33,7 @@ MODEL_SRC="$("$PY" -c "import sys; sys.path.insert(0, '.'); from backend.models 
 if [ -n "$MODEL_SRC" ] && [ -e "$MODEL_SRC" ]; then
   echo "  [OK] model source: $MODEL_SRC"
 else
-  echo "  [WARN] product.json not found (models.json can still be edited manually)"
+  echo "  [WARN] product.json not found (live account catalogue still works once a key is set)"
 fi
 
 if ! "$PY" -c "import ast; ast.parse(open('bridge.py', encoding='utf-8').read())" 2>/dev/null; then
@@ -79,5 +79,4 @@ trap cleanup EXIT
 "$PY" -u bridge.py \
   --port "$PORT" \
   --timeout "${WORKBUDDY_BRIDGE_TIMEOUT:-300}" \
-  --retries "${WORKBUDDY_BRIDGE_RETRIES:-2}" \
-  --models-file "$DIR/models.json" 2>&1 | tee -a "$LOG"
+  --retries "${WORKBUDDY_BRIDGE_RETRIES:-2}" 2>&1 | tee -a "$LOG"

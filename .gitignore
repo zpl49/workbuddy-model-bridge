@@ -4,9 +4,8 @@
 # Local state: API key, logs, stats, port registry
 /state/
 
-# Local model selection edited by the GUI (defaults to auto model)
+# Local model selection edited by the GUI
 /models.json
-/models.json.tmp
 
 # Python bytecode / caches
 __pycache__/

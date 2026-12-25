@@ -6,9 +6,11 @@ import asyncio
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -1373,7 +1375,10 @@ class TestFrontendAssets(unittest.TestCase):
         refs = set(re.findall(r"\$\('([^']+)'\)", js))
         self.assertEqual(refs - set(ids), set(), "app.js references missing element ids")
         self.assertIn("__GUI_BUILD__", html)
+        self.assertIn("loadUpstream(true)", html)
         self.assertIn("addRow()", html)
+        self.assertIn("saveModels()", html)
+        self.assertIn("addAllUpstream()", html)
         self.assertIn("首字", html)
         self.assertIn("setUsageTab", js)
         self.assertIn("renderAccountStats", js)
@@ -1405,13 +1410,20 @@ class TestFrontendAssets(unittest.TestCase):
             self.assertIn(word, html)
 
     def test_model_table_poll_never_overwrites_unsaved_edits(self):
+        html = (ROOT / "frontend/index.html").read_text()
         js = (ROOT / "frontend/app.js").read_text()
-        for needle in ("MODELS_DIRTY", "markModelsDirty", "sameModelTable",
+        self.assertNotIn("MODELS_DIRTY", js)
+        self.assertNotIn("markModelsDirty", js)
+        for needle in ("SAVED_MODELS", "isModelsDirty()", "models_rev", "instance_id",
+                       "acceptBackendModels", "saveModels()",
                        "setInterval(() => loadConfig(false), 30000)",
-                       "if (forceModels || !MODELS_DIRTY)",
-                       "addEventListener('input', markModelsDirty)"):
+                       "setInterval(() => loadUpstream(false), 20000)",
+                       "if (forceModels || !isModelsDirty())",
+                       "addEventListener('input', renderModelState)",
+                       "QUOTA_SEQ", "STATS_SEQ", "MERGED_RUNNING"):
             self.assertIn(needle, js)
-        self.assertNotIn("setInterval(loadConfig, 30000)", js)
+        for id_ in ("modelsyncbar", "modelsynctext", "modelstate"):
+            self.assertIn('id="' + id_ + '"', html)
 
     def test_eta_tile_removed(self):
         js = (ROOT / "frontend/app.js").read_text()
@@ -1555,7 +1567,42 @@ class TestPrefixAnnotation(unittest.TestCase):
         self.assertEqual(upstream._prefix_annotation(
             self._payload([{"role": "user", "content": "hi"}],
                           tools=[{"type": "function", "function": {"name": "t2"}}]), "s3"),
-            "tools_changed")
+            "tools_changed tools_count=1->1 tools_added=t2 tools_removed=t msg_prefix=2")
+
+    def test_tools_change_reports_names_only_diff(self):
+        def tools(*names, secret="SECRET-SCHEMA-TEXT"):
+            return [{"type": "function",
+                     "function": {"name": n, "description": secret + " " + n}} for n in names]
+        base = self._payload([{"role": "user", "content": "hi"}], tools=tools("a", "b"))
+        upstream._prefix_annotation(base, "s6")
+        # same names, one schema changed: only the name is reported, never the text
+        changed = self._payload([{"role": "user", "content": "hi"}],
+                                tools=tools("a", "b", secret="NEW-SECRET-TEXT")[:1]
+                                + tools("b"))
+        res = upstream._prefix_annotation(changed, "s6")
+        self.assertEqual(res, "tools_changed tools_count=2->2 tools_modified=a msg_prefix=2")
+        self.assertNotIn("SECRET", res)
+        # reordered only
+        upstream._prefix_annotation(base, "s7")
+        self.assertEqual(
+            upstream._prefix_annotation(
+                self._payload([{"role": "user", "content": "hi"}], tools=tools("b", "a")), "s7"),
+            "tools_changed tools_count=2->2 tools_reordered=2 msg_prefix=2")
+        # tools changed AND history diverged: msg_prefix exposes the divergence
+        upstream._prefix_annotation(base, "s8")
+        res = upstream._prefix_annotation(
+            self._payload([{"role": "user", "content": "different"}], tools=tools("a")), "s8")
+        self.assertEqual(res, "tools_changed tools_count=2->1 tools_removed=b msg_prefix=1")
+
+    def test_tools_change_caps_long_name_lists(self):
+        def tools(k):
+            return [{"type": "function", "function": {"name": f"tool_{i}_" + "x" * 60}}
+                    for i in range(k)]
+        upstream._prefix_annotation(self._payload([], tools=tools(1)), "s9")
+        res = upstream._prefix_annotation(self._payload([], tools=tools(12)), "s9")
+        self.assertIn("tools_added=", res)
+        self.assertIn(",+3", res)
+        self.assertLess(len(res), 400)
 
     def test_sessions_are_independent(self):
         a = self._payload([{"role": "user", "content": "hi"}])
@@ -1599,6 +1646,78 @@ class TestStreamIntegrity(unittest.TestCase):
         items = list(stream)
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["choices"][0]["delta"]["content"], "ok")
+
+    def test_close_during_active_read_only_shuts_socket(self):
+        """Client disconnect mid-read must not close resp under the reader thread."""
+        class BlockingResp:
+            def __init__(self):
+                self.entered = threading.Event()
+                self.release = threading.Event()
+                self.closed = threading.Event()
+
+            def readline(self):
+                self.entered.set()
+                self.release.wait(5)
+                return b""
+
+            def close(self):
+                self.closed.set()
+
+        class ShutdownSock:
+            def __init__(self):
+                self.shutdowns = []
+
+            def shutdown(self, how):
+                self.shutdowns.append(how)
+
+        class RecConn:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        resp, sock, conn = BlockingResp(), ShutdownSock(), RecConn()
+        stream = object.__new__(upstream.UpstreamStream)
+        stream.resp = resp
+        stream.conn = conn
+        stream._sock = sock
+        stream._state_lock = threading.Lock()
+        stream._reading = False
+        stream._closed = False
+        result = {}
+
+        def worker():
+            try:
+                list(stream)
+            except BaseException as exc:  # upstream_truncated after shutdown
+                result["error"] = exc
+
+        t = threading.Thread(target=worker)
+        t.start()
+        self.assertTrue(resp.entered.wait(3))
+        stream.close()
+        self.assertEqual(sock.shutdowns, [socket.SHUT_RDWR])
+        self.assertFalse(resp.closed.is_set())  # reader still owns resp
+        resp.release.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(resp.closed.wait(2))
+        self.assertTrue(conn.closed)
+        self.assertIsNotNone(result.get("error"))
+        self.assertNotIn("NoneType", str(result.get("error")))
+
+    def test_close_before_read_closes_response_and_conn(self):
+        resp, conn = _FakeResp([]), _FakeConn()
+        closed = []
+        resp.close = lambda: closed.append("resp")
+        stream = self._stream([])
+        stream.resp = resp
+        stream.close()
+        self.assertEqual(closed, ["resp"])
+        self.assertIsNone(stream.resp)
+        with self.assertRaises(upstream.UpstreamError):
+            list(stream)
 
     def test_session_key_prefers_prompt_cache_key(self):
         key = server.Bridge._session_key({"prompt_cache_key": "pc-1",
@@ -1699,13 +1818,10 @@ class TestWorkBuddyDiscovery(unittest.TestCase):
             self.assertEqual(found[-1], flat)
             self.assertNotIn(stale, found)
 
-    def test_models_file_roundtrip_is_utf8(self):
-        from backend import models
-        with tempfile.TemporaryDirectory() as td:
-            p = Path(td) / "models.json"
-            models.save_models([{"id": "glm-5.3", "name": "智谱 GLM-5.3"}], p)
-            self.assertEqual(json.loads(p.read_text(encoding="utf-8"))["models"][0]["name"], "智谱 GLM-5.3")
-            self.assertEqual(models.load_models(p)[0]["name"], "智谱 GLM-5.3")
+    def test_no_on_disk_upstream_model_cache(self):
+        for rel in ("backend/models.py", "backend/server.py", "backend/config.py"):
+            src = (ROOT / rel).read_text()
+            self.assertNotIn("account-models.json", src)
 
     def test_product_json_env_override(self):
         from backend import models
@@ -1775,40 +1891,39 @@ class TestAccountCatalogue(unittest.TestCase):
         self.assertEqual(models._normalize_account_catalogue({}), [])
         self.assertEqual(models._normalize_account_catalogue({"data": {"models": "x"}}), [])
 
-    def test_catalogue_cache_and_fallback(self):
-        with tempfile.TemporaryDirectory() as td:
-            cache = Path(td) / "account-models.json"
-            calls = []
+    def test_catalogue_in_memory_ttl_and_fallback(self):
+        models.reset_cache()
+        calls = []
 
-            def fetcher(key):
-                calls.append(key)
-                return models._normalize_account_catalogue(self.PAYLOAD)
+        def fetcher(key):
+            calls.append(key)
+            return models._normalize_account_catalogue(self.PAYLOAD)
 
-            with mock.patch.object(models, "ACCOUNT_MODELS_FILE", cache), \
-                 mock.patch.object(models, "ACCOUNT_MODELS_TTL_S", 100.0), \
-                 mock.patch.object(models, "_product_json_models", lambda: []):
-                cat = models.upstream_catalogue(api_key="k1", fetcher=fetcher, now=1000.0)
-                self.assertEqual(cat["source"], "account")
-                self.assertEqual(len(cat["models"]), 4)
-                self.assertTrue(cache.exists())
-                self.assertEqual(calls, ["k1"])
-                # Fresh cache answers without calling upstream.
-                cat2 = models.upstream_catalogue(api_key="k1", fetcher=lambda k: 1 / 0, now=1050.0)
-                self.assertEqual(cat2["source"], "account-cache")
-                self.assertEqual(len(cat2["models"]), 4)
-                # refresh=1 bypasses the fresh cache.
-                cat3 = models.upstream_catalogue(api_key="k1", refresh=True, fetcher=fetcher, now=1060.0)
-                self.assertEqual(cat3["source"], "account")
-                self.assertEqual(len(calls), 2)
-                # Stale cache + failed live call keeps the cache and reports the error.
-                cat4 = models.upstream_catalogue(api_key="k1", fetcher=lambda k: 1 / 0, now=2000.0)
-                self.assertEqual(cat4["source"], "account-cache")
-                self.assertEqual(len(cat4["models"]), 4)
-                self.assertTrue(cat4["error"])
-                # A different key never reuses another account's cache.
-                cat5 = models.upstream_catalogue(api_key="k2", fetcher=lambda k: 1 / 0, now=2000.0)
-                self.assertEqual(cat5["source"], "none")
-                self.assertEqual(cat5["models"], [])
+        with mock.patch.object(models, "MODELS_SYNC_INTERVAL_S", 100.0), \
+             mock.patch.object(models, "_product_json_models", lambda: []):
+            cat = models.upstream_catalogue(api_key="k1", fetcher=fetcher, now=1000.0)
+            self.assertEqual(cat["source"], "account")
+            self.assertEqual(len(cat["models"]), 4)
+            self.assertEqual(calls, ["k1"])
+            # Fresh in-memory snapshot answers without calling upstream.
+            cat2 = models.upstream_catalogue(api_key="k1", fetcher=lambda k: 1 / 0, now=1050.0)
+            self.assertEqual(cat2["source"], "account")
+            self.assertEqual(len(cat2["models"]), 4)
+            self.assertEqual(calls, ["k1"])
+            # refresh=1 bypasses the short in-memory TTL.
+            cat3 = models.upstream_catalogue(api_key="k1", refresh=True, fetcher=fetcher, now=1060.0)
+            self.assertEqual(cat3["source"], "account")
+            self.assertEqual(len(calls), 2)
+            # Stale snapshot + failed live call keeps the snapshot and reports error.
+            cat4 = models.upstream_catalogue(api_key="k1", fetcher=lambda k: 1 / 0, now=2000.0)
+            self.assertEqual(cat4["source"], "account-cache")
+            self.assertEqual(len(cat4["models"]), 4)
+            self.assertTrue(cat4["error"])
+            # A different key never reuses another account's snapshot.
+            cat5 = models.upstream_catalogue(api_key="k2", fetcher=lambda k: 1 / 0, now=2000.0)
+            self.assertEqual(cat5["source"], "none")
+            self.assertEqual(cat5["models"], [])
+        models.reset_cache()
 
     def test_product_json_fallback_drops_legacy_and_claude_aliases(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1830,8 +1945,8 @@ class TestAccountCatalogue(unittest.TestCase):
             old = os.environ.get("WORKBUDDY_PRODUCT_JSON")
             os.environ["WORKBUDDY_PRODUCT_JSON"] = str(fake)
             try:
-                with mock.patch.object(models, "ACCOUNT_MODELS_FILE", Path(td) / "cache.json"):
-                    cat = models.upstream_catalogue(api_key="", fetcher=lambda k: [], now=1.0)
+                models.reset_cache()
+                cat = models.upstream_catalogue(api_key="", fetcher=lambda k: [], now=1.0)
                 self.assertEqual(cat["source"], "product.json")
                 self.assertEqual([m["id"] for m in cat["models"]], ["glm-5.3", "hy4-preview"])
             finally:
@@ -2496,51 +2611,125 @@ class TestFreeQuotaTracker(unittest.TestCase):
             self.assertEqual(calls, [])
 
 
-class TestModelSeeding(unittest.TestCase):
-    def test_seed_when_models_file_missing(self):
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "models.json"
-            cat = {"source": "account", "models": [
-                {"id": "auto", "name": "Auto"},
-                {"id": "deepseek-v4.1-flash", "name": "DS"},
-            ]}
-            seeded = models.seed_models_file(path, catalogue=cat)
-            self.assertEqual([m["id"] for m in seeded], ["auto", "deepseek-v4.1-flash"])
-            self.assertTrue(path.exists())
-            self.assertEqual([m["id"] for m in models.load_models(path)],
-                             ["auto", "deepseek-v4.1-flash"])
+class TestLiveModelSync(unittest.TestCase):
+    def tearDown(self):
+        models.reset_cache()
 
-    def test_seed_skips_curated_models(self):
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "models.json"
-            models.save_models([{"id": "mine", "real_model": "mine"}], path)
-            seeded = models.seed_models_file(path, catalogue={"source": "account", "models": [
-                {"id": "other"}]})
-            self.assertIsNone(seeded)
-            self.assertEqual([m["id"] for m in models.load_models(path)], ["mine"])
+    def test_refresh_picks_up_newly_enabled_upstream_model(self):
+        models.reset_cache()
+        first = [{"id": "deepseek-v4.1-flash", "name": "DS"}]
+        second = first + [{"id": "kimi-k3.2-flash", "name": "Kimi-K3.2-Flash"}]
+        state = {"cur": first}
 
-    def test_seed_replaces_builtin_auto_fallback(self):
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "models.json"
-            models.save_models([{"id": "auto"}], path)
-            seeded = models.seed_models_file(path, catalogue={"source": "product.json", "models": [
-                {"id": "a"}, {"id": "b"}]})
-            self.assertEqual([m["id"] for m in seeded], ["a", "b"])
+        def fetcher(key):
+            return state["cur"]
 
-    def test_seed_without_catalogue_leaves_file_missing(self):
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "models.json"
-            self.assertIsNone(models.seed_models_file(
-                path, catalogue={"source": "none", "models": []}))
-            self.assertFalse(path.exists())
-            self.assertEqual([m["id"] for m in models.load_models(path)], ["auto"])
+        with mock.patch.object(models, "MODELS_SYNC_INTERVAL_S", 0.0):
+            cat1 = models.upstream_catalogue(api_key="k", fetcher=fetcher)
+            self.assertEqual([m["id"] for m in cat1["models"]], ["deepseek-v4.1-flash"])
+            state["cur"] = second
+            cat2 = models.upstream_catalogue(api_key="k", refresh=True, fetcher=fetcher)
+            self.assertEqual([m["id"] for m in cat2["models"]],
+                             ["deepseek-v4.1-flash", "kimi-k3.2-flash"])
 
-    def test_models_are_unconfigured_detects_product_seed(self):
+    def test_no_local_model_cache_file_written(self):
         with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "models.json"
-            models.save_models([{"id": "a"}, {"id": "b"}], path)
-            with mock.patch.object(models, "product_json_model_ids", return_value=["a", "b"]):
-                self.assertTrue(models.models_are_unconfigured(models.load_models(path), path))
-            with mock.patch.object(models, "product_json_model_ids", return_value=["a", "c"]):
-                self.assertFalse(models.models_are_unconfigured(models.load_models(path), path))
+            models.reset_cache()
+            with mock.patch.object(models, "_product_json_models", lambda: []):
+                cat = models.upstream_catalogue(api_key="k", fetcher=lambda k: [{"id": "glm-5.3"}])
+            self.assertEqual(cat["models"][0]["id"], "glm-5.3")
+            self.assertEqual(list(Path(td).iterdir()), [])
+
+    def test_user_exposed_models_persist_and_survive_catalogue_refresh(self):
+        import asyncio
+        import types
+        from backend import server
+
+        cat = {"models": [{"id": "auto", "real_model": "auto"},
+                          {"id": "kimi-k3.2-flash", "real_model": "kimi-k3.2-flash"}],
+               "source": "account", "fetched_at": 1.0, "error": None}
+        with tempfile.TemporaryDirectory() as td:
+            mf = Path(td) / "models.json"
+            with mock.patch.object(server, "upstream_catalogue", return_value=cat), \
+                 mock.patch.object(server, "write_registry"), \
+                 mock.patch.object(server, "Stats"), \
+                 mock.patch.object(server.quota_history, "UsageHistory"), \
+                 mock.patch.object(server.quota, "QuotaTracker"), \
+                 mock.patch.object(server.free_quota, "FreeQuotaTracker"):
+                b = server.Bridge(types.SimpleNamespace(port=15723, models_file=str(mf)))
+                try:
+                    # First run seeds models.json from the live catalogue.
+                    self.assertTrue(mf.exists())
+                    # User curates a smaller exposed list and saves it.
+                    custom = [{"name": "Kimi", "id": "kimi-alias",
+                               "real_model": "kimi-k3.2-flash",
+                               "context_window": 1000000}]
+                    st, body, _ = asyncio.run(b.route("POST", "/api/models", {"models": custom}, {}))
+                    self.assertEqual(st, 200)
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(b.resolve_model("kimi-alias"), "kimi-k3.2-flash")
+                    # Upstream refresh adds a new model: dropdown sees it, exposed list does not change.
+                    cat2 = {"models": cat["models"] + [{"id": "glm-new"}], "source": "account",
+                            "fetched_at": 2.0, "error": None}
+                    with mock.patch.object(server, "upstream_catalogue", return_value=cat2):
+                        b.refresh_upstream(force=True)
+                    self.assertEqual([m["id"] for m in b.upstream_models],
+                                     ["auto", "kimi-k3.2-flash", "glm-new"])
+                    self.assertEqual([m["id"] for m in b.models], ["kimi-alias"])
+                    # /v1/models reflects the saved user list.
+                    st, body, _ = asyncio.run(b.route("GET", "/v1/models", {}, {}))
+                    self.assertEqual([m["id"] for m in body["data"]], ["kimi-alias"])
+                    # Reload from disk keeps the user's list.
+                    self.assertEqual([m["id"] for m in models.load_models(mf)], ["kimi-alias"])
+                finally:
+                    b.stop_catalogue_loop()
+
+    def test_model_conflict_and_external_disk_reload(self):
+        import asyncio
+        import types
+        from backend import server
+
+        cat = {"models": [{"id": "auto"}, {"id": "m2"}], "source": "account",
+               "fetched_at": 1.0, "error": None}
+        with tempfile.TemporaryDirectory() as td:
+            mf = Path(td) / "models.json"
+            with mock.patch.object(server, "upstream_catalogue", return_value=cat), \
+                 mock.patch.object(server, "write_registry"), \
+                 mock.patch.object(server, "Stats"), \
+                 mock.patch.object(server.quota_history, "UsageHistory"), \
+                 mock.patch.object(server.quota, "QuotaTracker"), \
+                 mock.patch.object(server.free_quota, "FreeQuotaTracker"):
+                b = server.Bridge(types.SimpleNamespace(port=15723, models_file=str(mf)))
+                try:
+                    st, cfg, _ = asyncio.run(b.route("GET", "/api/config", {}, {}))
+                    self.assertEqual(st, 200)
+                    inst, rev = cfg["instance_id"], cfg["models_rev"]
+                    # Matching rev saves fine and bumps rev.
+                    st, body, _ = asyncio.run(b.route("POST", "/api/models", {
+                        "models": [{"id": "a", "name": "A"}],
+                        "base_rev": rev, "instance_id": inst}, {}))
+                    self.assertEqual(st, 200)
+                    self.assertGreater(body["models_rev"], rev)
+                    new_rev = body["models_rev"]
+                    # Stale rev is rejected with 409 and current state.
+                    st, body, _ = asyncio.run(b.route("POST", "/api/models", {
+                        "models": [{"id": "stale"}], "base_rev": rev, "instance_id": inst}, {}))
+                    self.assertEqual(st, 409)
+                    self.assertTrue(body["conflict"])
+                    self.assertEqual([m["id"] for m in b.models], ["a"])
+                    # Different instance_id (restart) is rejected.
+                    st, _, _ = asyncio.run(b.route("POST", "/api/models", {
+                        "models": [{"id": "dead"}], "base_rev": new_rev,
+                        "instance_id": "other-instance"}, {}))
+                    self.assertEqual(st, 409)
+                    # External edit to models.json on disk is picked up via sync.
+                    models.save_models([{"id": "external"}, {"id": "m2"}], mf)
+                    stt = mf.stat()
+                    os.utime(mf, ns=(stt.st_atime_ns, stt.st_mtime_ns + 5_000_000_000))
+                    st, cfg2, _ = asyncio.run(b.route("GET", "/api/config", {}, {}))
+                    self.assertEqual([m["id"] for m in cfg2["models"]], ["external", "m2"])
+                    st, v1, _ = asyncio.run(b.route("GET", "/v1/models", {}, {}))
+                    self.assertEqual([m["id"] for m in v1["data"]], ["external", "m2"])
+                finally:
+                    b.stop_catalogue_loop()
 

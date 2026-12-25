@@ -23,10 +23,13 @@ function copyRaw(text) {
 }
 function copyField(id) { copyRaw($(id).textContent); }
 
-let MODELS_DIRTY = false;
+// Models state: SAVED_MODELS/MODELS_REV/INSTANCE_ID mirror the backend. Dirty is
+// derived from DOM vs SAVED_MODELS so it can never get stuck suppressing updates.
+let SAVED_MODELS = [];
+let MODELS_REV = null;
+let INSTANCE_ID = null;
 let CONFIG_SEQ = 0;
-
-function markModelsDirty() { MODELS_DIRTY = true; }
+let UPSTREAM_SEQ = 0;
 
 function sameModelTable(cur, next) {
   return cur.length === next.length && cur.every((m, i) => {
@@ -37,11 +40,38 @@ function sameModelTable(cur, next) {
   });
 }
 
+function isModelsDirty() {
+  return !sameModelTable(readTable(), SAVED_MODELS);
+}
+
+function renderModelState() {
+  const el = $('modelstate');
+  if (!el) return;
+  const dirty = isModelsDirty();
+  el.textContent = dirty ? '有未保存修改（保存后才影响 /v1/models）' : ('与后端一致 · ' + SAVED_MODELS.length + ' 个');
+  el.className = dirty ? 'tip warn' : 'tip';
+}
+
+function showModelSyncBar(text) {
+  const bar = $('modelsyncbar');
+  const t = $('modelsynctext');
+  if (t) t.textContent = text;
+  if (bar) bar.hidden = false;
+}
+
+function hideModelSyncBar() {
+  const bar = $('modelsyncbar');
+  if (bar) bar.hidden = true;
+}
+
 async function loadConfig(forceModels) {
   const seq = ++CONFIG_SEQ;
   try {
-    const d = await (await apiFetch('/api/config')).json();
-    if (seq !== CONFIG_SEQ) return;
+    const r = await apiFetch('/api/config');
+    const d = await r.json();
+    if (seq !== CONFIG_SEQ || !r.ok) throw new Error('HTTP ' + r.status);
+    const prevInst = INSTANCE_ID;
+    INSTANCE_ID = d.instance_id || INSTANCE_ID;
     $('status').textContent = '运行中';
     $('status').className = 'badge ok';
     $('port').textContent = ':' + d.port;
@@ -49,25 +79,54 @@ async function loadConfig(forceModels) {
     $('ep_chat').textContent = d.endpoints.chat;
     $('ep_resp').textContent = d.endpoints.responses;
     $('upstream_url').textContent = d.upstream || '—';
-    // The 30s status poll must never wipe unsaved rows or in-progress edits.
-    if (forceModels || !MODELS_DIRTY) {
-      const next = d.models || [];
-      if (!sameModelTable(readTable(), next)) renderModels(next);
+
+    const next = d.models || [];
+    const backendChanged = !sameModelTable(next, SAVED_MODELS);
+    SAVED_MODELS = next;
+    MODELS_REV = d.models_rev != null ? d.models_rev : MODELS_REV;
+
+    if (prevInst && prevInst !== d.instance_id) {
+      // Bridge restarted: local draft belonged to a dead process. Sync to backend truth.
+      renderModels(SAVED_MODELS);
+      hideModelSyncBar();
+      flash('桥接服务已重启，已同步后端最新模型列表');
+      loadUpstream(false);
+      loadKeyStatus();
+    } else if (forceModels || !isModelsDirty()) {
+      if (!sameModelTable(readTable(), SAVED_MODELS)) renderModels(SAVED_MODELS);
+      hideModelSyncBar();
+    } else if (backendChanged) {
+      showModelSyncBar('后端模型列表已变化（当前 ' + SAVED_MODELS.length + ' 个），下方有未保存的本地编辑。');
     }
+    renderModelState();
   } catch (e) {
     $('status').textContent = '离线';
     $('status').className = 'badge';
   }
 }
 
-const UPSTREAM_SRC = { 'account': 'WorkBuddy 账号', 'account-cache': '账号缓存', 'product.json': 'product.json 回退' };
+function acceptBackendModels() {
+  renderModels(SAVED_MODELS);
+  hideModelSyncBar();
+  renderModelState();
+  flash('已同步为后端版本（' + SAVED_MODELS.length + ' 个）');
+}
+
+const UPSTREAM_SRC = {
+  'account': 'WorkBuddy 账号实时同步',
+  'account-cache': '账号内存快照',
+  'product.json': 'product.json 回退',
+};
 
 async function loadUpstream(refresh) {
+  const seq = ++UPSTREAM_SEQ;
   const s = $('upstream');
   const prev = s.value;
-  s.innerHTML = '<option value="">加载中…</option>';
+  const prevSig = [...s.options].map((o) => o.value).join('|');
   try {
-    const d = await (await apiFetch('/api/upstream-models' + (refresh ? '?refresh=1' : ''))).json();
+    const r = await apiFetch('/api/upstream-models' + (refresh ? '?refresh=1' : ''));
+    const d = await r.json();
+    if (seq !== UPSTREAM_SEQ) return;
     UPSTREAM = d.data || [];
     if (!UPSTREAM.length) {
       s.innerHTML = '<option value="">无模型</option>';
@@ -77,17 +136,21 @@ async function loadUpstream(refresh) {
     }
     const src = UPSTREAM_SRC[d.source] || d.source || '';
     let note = src + ' · ' + UPSTREAM.length + ' 个模型';
-    if (d.fetched_at) note += ' · 同步于 ' + new Date(d.fetched_at * 1000).toLocaleString();
-    if (d.source === 'account-cache' && d.error) note += ' · 刷新失败，使用缓存';
+    if (d.fetched_at) note += ' · 同步于 ' + new Date(d.fetched_at * 1000).toLocaleTimeString();
+    if (d.source === 'account-cache' && d.error) note += ' · 刷新失败，使用内存快照';
     $('srcnote').textContent = note;
     $('srcnote').className = d.source === 'product.json' ? 'tip err' : 'tip';
-    s.innerHTML = '<option value="">选择模型…</option>' + UPSTREAM.map((m) => {
-      const name = (m.name && m.name !== m.id) ? m.name + ' (' + m.id + ')' : m.id;
-      const ctx = m.context_window ? Math.round(m.context_window / 1000) + 'k' : '';
-      return '<option value="' + esc(m.id) + '">' + esc(name) + (ctx ? ' · ' + ctx : '') + '</option>';
-    }).join('');
+    const sig = '|' + UPSTREAM.map((m) => m.id).join('|');
+    if (prevSig !== sig) {
+      s.innerHTML = '<option value="">选择模型…</option>' + UPSTREAM.map((m) => {
+        const name = (m.name && m.name !== m.id) ? m.name + ' (' + m.id + ')' : m.id;
+        const ctx = m.context_window ? Math.round(m.context_window / 1000) + 'k' : '';
+        return '<option value="' + esc(m.id) + '">' + esc(name) + (ctx ? ' · ' + ctx : '') + '</option>';
+      }).join('');
+    }
     if (prev && [...s.options].some((o) => o.value === prev)) s.value = prev;
   } catch (e) {
+    if (seq !== UPSTREAM_SEQ) return;
     s.innerHTML = '<option value="">加载失败</option>';
     $('srcnote').textContent = '加载失败';
     $('srcnote').className = 'tip err';
@@ -102,6 +165,7 @@ function renderModels(models) {
     + '<td><input value="' + (m.context_window || 200000) + '" type="number"></td>'
     + '<td><button class="danger" onclick="delRow(' + i + ')">删除</button></td>'
     + '</tr>').join('');
+  renderModelState();
 }
 
 function addRow() {
@@ -109,8 +173,7 @@ function addRow() {
   cur.push({ name: '', id: '', real_model: null, context_window: 200000,
              capabilities: ['chat', 'tools', 'reasoning'] });
   renderModels(cur);
-  markModelsDirty();
-  flash('已新增一行');
+  flash('已新增一行（未保存，点「保存」后生效）');
 }
 
 function readTable() {
@@ -128,14 +191,14 @@ function readTable() {
 
 function delRow(i) {
   $('modelsbody').deleteRow(i);
-  markModelsDirty();
+  renderModelState();
 }
 
 function addFromUpstream() {
   const id = $('upstream').value;
   if (!id) return flash('先选模型');
   const cur = readTable();
-  if (cur.some((m) => m.id === id)) return flash('已存在');
+  if (cur.some((m) => m.id === id)) return flash('当前编辑列表中已存在 ' + id);
   const src = UPSTREAM.find((m) => m.id === id) || {};
   cur.push({
     name: src.name || id, id, real_model: id,
@@ -143,8 +206,25 @@ function addFromUpstream() {
     capabilities: src.capabilities || ['chat', 'tools', 'reasoning'],
   });
   renderModels(cur);
-  markModelsDirty();
-  flash('已加入');
+  flash('已加入编辑列表（未保存，点「保存」后生效）');
+}
+
+function addAllUpstream() {
+  const cur = readTable();
+  const existing = new Set(cur.map((m) => m.id));
+  let added = 0;
+  UPSTREAM.forEach((src) => {
+    if (!src.id || existing.has(src.id)) return;
+    cur.push({
+      name: src.name || src.id, id: src.id, real_model: src.id,
+      context_window: src.context_window || 200000,
+      capabilities: src.capabilities || ['chat', 'tools', 'reasoning'],
+    });
+    existing.add(src.id);
+    added++;
+  });
+  renderModels(cur);
+  flash(added ? ('已加入 ' + added + ' 个（未保存，点「保存」后生效）') : '上游模型都已在编辑列表中');
 }
 
 async function saveModels() {
@@ -153,14 +233,26 @@ async function saveModels() {
   try {
     const r = await apiFetch('/api/models', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ models }),
+      body: JSON.stringify({ models, base_rev: MODELS_REV, instance_id: INSTANCE_ID }),
     });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.error?.message || '保存失败');
-    MODELS_DIRTY = false;
-    flash('已保存 ' + models.length + ' 个');
-    await loadConfig(true);
-  } catch (e) { flash('保存失败'); }
+    if (r.status === 409 && d.conflict) {
+      SAVED_MODELS = d.models || [];
+      MODELS_REV = d.models_rev != null ? d.models_rev : MODELS_REV;
+      INSTANCE_ID = d.instance_id || INSTANCE_ID;
+      showModelSyncBar('保存冲突：后端模型已被其它操作修改（当前 ' + SAVED_MODELS.length + ' 个）。选择「同步后端版本」或「以当前编辑覆盖」。');
+      renderModelState();
+      return flash('保存冲突：后端版本已变化');
+    }
+    if (!r.ok) throw new Error((d.error && d.error.message) || '保存失败');
+    SAVED_MODELS = d.models || models;
+    MODELS_REV = d.models_rev != null ? d.models_rev : MODELS_REV;
+    INSTANCE_ID = d.instance_id || INSTANCE_ID;
+    renderModels(SAVED_MODELS);
+    hideModelSyncBar();
+    renderModelState();
+    flash('已保存 ' + SAVED_MODELS.length + ' 个 · /v1/models 已同步');
+  } catch (e) { flash('保存失败：' + (e.message || '网络错误')); }
 }
 
 let LAST_STATS = null;
@@ -559,28 +651,50 @@ function renderLogs() {
   $('lognext').disabled = LOG_PAGE >= pages;
 }
 
+let STATS_SEQ = 0;
+let MERGED_RUNNING = false;
+
 async function loadStats() {
+  const seq = ++STATS_SEQ;
+  const rkey = quotaRange();
+  const q = (QUOTA && QUOTA.range === rkey) ? QUOTA : {};
+  let url = '/stats';
+  if (q.window_start != null && q.window_end != null) {
+    url += '?from=' + encodeURIComponent(q.window_start)
+      + '&to=' + encodeURIComponent(q.window_end);
+  }
   try {
-    const q = QUOTA || {};
-    let url = '/stats';
-    if (q.window_start != null && q.window_end != null) {
-      url += '?from=' + encodeURIComponent(q.window_start)
-        + '&to=' + encodeURIComponent(q.window_end);
-    }
-    const d = await (await apiFetch(url)).json();
+    const r = await apiFetch(url);
+    const d = await r.json();
+    if (!r.ok || seq !== STATS_SEQ || rkey !== quotaRange()) return;
     LAST_STATS = d;
     renderStats(d);
     renderLogs();
-  } catch (e) {}
+  } catch (e) {
+    if (seq !== STATS_SEQ) return;
+    const sm = USAGE_TAB === 'local' ? $('statsmeta') : $('astatsmeta');
+    if (sm) { sm.hidden = false; sm.textContent = '统计数据加载失败（当前显示上次成功结果）'; }
+  }
 }
 
 async function refreshMerged() {
-  await loadQuota();
-  await loadStats();
+  if (MERGED_RUNNING) return;
+  MERGED_RUNNING = true;
+  try {
+    const ok = await loadQuota();
+    if (ok) await loadStats();
+  } finally {
+    MERGED_RUNNING = false;
+  }
 }
 
 async function onRangeChange() {
   LOG_PAGE = 1;
+  ALOG_PAGE = 1;
+  EXPANDED.clear();
+  AEXPANDED.clear();
+  const sm = USAGE_TAB === 'local' ? $('statsmeta') : $('astatsmeta');
+  if (sm) { sm.hidden = false; sm.textContent = '正在切换时间段…'; }
   await refreshMerged();
 }
 
@@ -617,6 +731,8 @@ async function saveKey() {
     if (!r.ok) throw new Error(d.error?.message || '保存失败');
     $('apikey').value = '';
     setKeyStatus(d.masked, 'ok');
+    // Key save can change backend upstream catalogue and exposed models.
+    await Promise.all([loadUpstream(true), loadConfig(true), loadKeyStatus()]);
     runDiag();
   } catch (e) { setKeyStatus('保存失败', 'err'); }
 }
@@ -630,7 +746,7 @@ async function deleteKey() {
     $('apikey').value = '';
     if (d.env_source_remains) setKeyStatus('已删除，但环境变量仍然生效', 'warn');
     else setKeyStatus('已删除', 'ok');
-    loadKeyStatus();
+    await Promise.all([loadUpstream(true), loadConfig(true), loadKeyStatus()]);
   } catch (e) { setKeyStatus('删除失败', 'err'); }
 }
 
@@ -1161,39 +1277,63 @@ function quotaRange() {
   return ($('qrange') || {}).value || '24h';
 }
 
+let QUOTA_SEQ = 0;
+
 async function loadQuota() {
+  const seq = ++QUOTA_SEQ;
+  const rkey = quotaRange();
   try {
-    const r = await apiFetch('/api/quota?range=' + encodeURIComponent(quotaRange()));
+    const r = await apiFetch('/api/quota?range=' + encodeURIComponent(rkey));
     if (!r.ok) throw new Error('HTTP ' + r.status);
-    QUOTA = await r.json();
+    const d = await r.json();
+    if (seq !== QUOTA_SEQ || rkey !== quotaRange()) return false;
+    QUOTA = d;
     renderQuota();
     maybeAutoConnectQuota();
+    return true;
   } catch (e) {
-    const st = $('qstatus');
-    if (st) { st.textContent = '离线'; st.className = 'badge err'; }
+    if (seq === QUOTA_SEQ) {
+      const st = $('qstatus');
+      if (st) { st.textContent = QUOTA ? '同步失败 · 旧数据' : '离线'; st.className = 'badge err'; }
+      const qn = $('qnote');
+      if (qn) { qn.textContent = '余额同步失败：' + (e.message || '网络错误'); qn.className = 'tip err'; }
+    }
+    return false;
   }
 }
 
 async function refreshQuota() {
   const btn = $('qrefresh');
   if (btn) btn.disabled = true;
+  const rkey = quotaRange();
   try {
-    const r = await apiFetch('/api/quota/refresh?range=' + encodeURIComponent(quotaRange()), { method: 'POST' });
-    if (r.ok) { QUOTA = await r.json(); renderQuota();
-    await loadStats(); }
-  } catch (e) {}
-  if (btn) btn.disabled = false;
+    const r = await apiFetch('/api/quota/refresh?range=' + encodeURIComponent(rkey), { method: 'POST' });
+    if (r.ok && rkey === quotaRange()) {
+      QUOTA = await r.json();
+      QUOTA_SEQ++;
+      renderQuota();
+      await loadStats();
+    }
+  } catch (e) {} finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function syncQuotaHistory() {
   const btn = $('qsync');
   if (btn) { btn.disabled = true; btn.textContent = '同步中…'; }
+  const rkey = quotaRange();
   try {
-    const r = await apiFetch('/api/quota/history/sync?full=1&range=' + encodeURIComponent(quotaRange()), { method: 'POST' });
-    if (r.ok) { QUOTA = await r.json(); renderQuota();
-    await loadStats(); }
-  } catch (e) {}
-  if (btn) { btn.disabled = false; btn.textContent = '同步历史'; }
+    const r = await apiFetch('/api/quota/history/sync?full=1&range=' + encodeURIComponent(rkey), { method: 'POST' });
+    if (r.ok && rkey === quotaRange()) {
+      QUOTA = await r.json();
+      QUOTA_SEQ++;
+      renderQuota();
+      await loadStats();
+    }
+  } catch (e) {} finally {
+    if (btn) { btn.disabled = false; btn.textContent = '同步历史'; }
+  }
 }
 
 function setQuotaView(v) {
@@ -1289,7 +1429,7 @@ async function autoConnectQuotaAuth(silent, fromDialog) {
     const r = await apiFetch('/api/quota/auth/auto?range=' + encodeURIComponent(quotaRange()), { method: 'POST' });
     const body = await r.json().catch(() => ({}));
     if (r.ok) {
-      QUOTA = body; renderQuota();
+      QUOTA = body; QUOTA_SEQ++; renderQuota();
       await loadStats();
       if (!silent) { quotaAuthMsg('已自动连接并同步历史', 'ok'); closeQuotaAuth(); }
       return true;
@@ -1365,7 +1505,7 @@ async function saveQuotaAuth() {
     });
     const body = await r.json().catch(() => ({}));
     if (r.ok) {
-      QUOTA = body; renderQuota();
+      QUOTA = body; QUOTA_SEQ++; renderQuota();
       await loadStats();
       if (ta) ta.value = '';
       closeQuotaAuth();
@@ -1380,7 +1520,7 @@ async function importQuotaAuthChrome() {
   return autoConnectQuotaAuth(false);
 }
 
-$('modelsbody').addEventListener('input', markModelsDirty);
+$('modelsbody').addEventListener('input', renderModelState);
 initLogCols();
 try { USAGE_TAB = localStorage.getItem('wb_usage_tab') === 'local' ? 'local' : 'account'; } catch (e) {}
 setUsageTab(USAGE_TAB);
@@ -1391,6 +1531,7 @@ refreshMerged();
 initQuotaChartHover();
 setInterval(refreshMerged, 5000);
 setInterval(() => loadConfig(false), 30000);
+setInterval(() => loadUpstream(false), 20000);
 let __qResizeT = 0;
 window.addEventListener('resize', () => {
   clearTimeout(__qResizeT);

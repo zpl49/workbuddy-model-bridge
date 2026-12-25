@@ -67,7 +67,7 @@ for /f "delims=" %%i in ('"%PYEXE%" -c "import sys;sys.path.insert(0,'.');from b
 if defined MODEL_SRC if exist "%MODEL_SRC%" (
   echo   [OK] model source: %MODEL_SRC%
 ) else (
-  echo   [WARN] product.json not found ^(models.json can still be edited manually^)
+  echo   [WARN] product.json not found ^(live account catalogue still works once a key is set^)
 )
 echo.
 
@@ -101,7 +101,7 @@ set "PYTHONIOENCODING=utf-8"
 
 REM Python mirrors its log to %LOG% as UTF-8; avoids PowerShell Tee-Object
 REM (UTF-16LE output + NativeCommandError noise on stderr).
-"%PYEXE%" -u "%DIR%bridge.py" --port %WORKBUDDY_BRIDGE_PORT% --timeout %WORKBUDDY_BRIDGE_TIMEOUT% --retries %WORKBUDDY_BRIDGE_RETRIES% --models-file "%DIR%models.json" --log-file "%LOG%"
+"%PYEXE%" -u "%DIR%bridge.py" --port %WORKBUDDY_BRIDGE_PORT% --timeout %WORKBUDDY_BRIDGE_TIMEOUT% --retries %WORKBUDDY_BRIDGE_RETRIES% --log-file "%LOG%"
 
 echo.
 echo ------------------------------------------------------------

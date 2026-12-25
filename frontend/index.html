@@ -208,6 +208,7 @@
   <div class="bar">
     <select id="upstream"><option value="">加载中…</option></select>
     <button class="primary" onclick="addFromUpstream()">加入</button>
+    <button onclick="addAllUpstream()">全部加入</button>
     <span class="spacer"></span>
     <button onclick="loadUpstream(true)">刷新</button>
   </div>
@@ -216,7 +217,12 @@
     <thead><tr><th style="width:22%">显示名</th><th style="width:26%">模型 ID</th><th style="width:24%">上游模型</th><th style="width:16%">上下文</th><th></th></tr></thead>
     <tbody id="modelsbody"></tbody>
   </table>
-  <div class="bar" style="margin-top:14px"><button class="primary" onclick="saveModels()">保存</button><button onclick="addRow()">新增</button><span class="muted" id="msg"></span></div>
+  <div class="bar" id="modelsyncbar" style="margin-top:10px" hidden>
+    <span class="tip warn" id="modelsynctext"></span>
+    <button onclick="acceptBackendModels()">同步后端版本</button>
+    <button class="primary" onclick="saveModels()">以当前编辑覆盖</button>
+  </div>
+  <div class="bar" style="margin-top:14px"><button class="primary" onclick="saveModels()">保存</button><button onclick="addRow()">新增</button><span class="tip" id="modelstate"></span><span class="muted" id="msg"></span></div>
 </section>
 
 </div>

@@ -18,21 +18,22 @@ IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 
 # Bump when frontend assets change; used as a cache-busting key.
-GUI_BUILD = "20261223w"
+GUI_BUILD = "20261223z"
 
 REGISTRY_FILE = Path(os.environ.get("WORKBUDDY_BRIDGE_REGISTRY", str(STATE_DIR / "bridge.json")))
 STATS_FILE = Path(os.environ.get("WORKBUDDY_BRIDGE_STATE", str(STATE_DIR / "stats.json")))
 QUOTA_FILE = Path(os.environ.get("WORKBUDDY_BRIDGE_QUOTA_STATE", str(STATE_DIR / "quota-samples.jsonl")))
 KEY_FILE = STATE_DIR / "api-key.txt"
+# User-curated exposed model list (edited via GUI). Never used as the source
+# for the upstream dropdown — that comes live from the account API.
 MODELS_FILE = PROJECT_ROOT / "models.json"
-# Per-account model catalogue (GET /v2/enterprises/personal/models with the
-# same API key as chat) cached so the GUI works offline and across restarts.
-ACCOUNT_MODELS_FILE = Path(os.environ.get(
-    "WORKBUDDY_BRIDGE_ACCOUNT_MODELS", str(STATE_DIR / "account-models.json")))
+# Authoritative upstream model catalogue for the dropdown: fetched live into
+# a short-lived in-memory snapshot (no local cache file).
 ACCOUNT_MODELS_URL = os.environ.get(
     "WORKBUDDY_ACCOUNT_MODELS_URL",
     "https://www.workbuddy.cn/v2/enterprises/personal/models")
-ACCOUNT_MODELS_TTL_S = float(os.environ.get("WORKBUDDY_ACCOUNT_MODELS_TTL_S", 6 * 3600))
+MODELS_SYNC_INTERVAL_S = float(os.environ.get("WORKBUDDY_MODELS_SYNC_INTERVAL", "20"))
+MODELS_FETCH_TIMEOUT_S = float(os.environ.get("WORKBUDDY_MODELS_TIMEOUT", "10"))
 
 # Reasoning effort levels exposed to clients and mapped for upstream.
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultracode")
@@ -97,12 +98,11 @@ LOGIN_BROWSER_DIR = Path(os.environ.get(
 # How long the login window waits for the user to finish logging in.
 LOGIN_BROWSER_TIMEOUT_S = float(os.environ.get("WORKBUDDY_BRIDGE_LOGIN_TIMEOUT", "300"))
 
-# Fallback used only when models.json is missing.
+# Fallback used only when models.json does not exist and no catalogue is reachable.
 DEFAULT_MODELS = [
     {"id": "auto", "real_model": None, "context_window": 200000,
      "name": "WorkBuddy Auto", "capabilities": ["chat", "tools", "reasoning"]},
 ]
-
 
 _PRODUCT_JSON_REL = Path("resources/app.asar.unpacked/cli/product.json")
 
